@@ -1,0 +1,6 @@
+{
+  "name": "TextForge",
+  "description": "Pro tabbed text and code editor with syntax highlighting, regex search, encoding converter, snippets, macros, diff viewer, and Markdown preview.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
