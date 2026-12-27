@@ -40,6 +40,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -104,9 +105,21 @@ fun EditorCanvas(
         )
     }
 
-    val gutterDigits = remember(lineCount) { lineCount.toString().length.coerceAtLeast(2) }
-    val gutterWidthDp = remember(gutterDigits, settings.fontSizeSp) {
-        ((gutterDigits * (settings.fontSizeSp * 0.72f)) + 26f).dp.coerceAtLeast(46.dp)
+    val gutterFontSizeSp = (settings.fontSizeSp * 0.85f).coerceAtLeast(9.5f)
+    val gutterLineHeightSp = settings.fontSizeSp * settings.lineSpacingMultiplier
+    val textMeasurer = rememberTextMeasurer()
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val widestNumberText = remember(lineCount) { "8".repeat(lineCount.toString().length) }
+    val gutterWidthDp = remember(widestNumberText, gutterFontSizeSp, settings.fontId, density) {
+        val measuredPx = textMeasurer.measure(
+            text = widestNumberText,
+            style = TextStyle(
+                fontFamily = settings.fontId.family,
+                fontSize = gutterFontSizeSp.sp,
+                fontWeight = FontWeight.Bold,
+            ),
+        ).size.width
+        with(density) { measuredPx.toDp() } + 12.dp
     }
 
     // Track exact vertical position of each logical line from TextLayoutResult
@@ -147,8 +160,8 @@ fun EditorCanvas(
                     lineCount = lineCount,
                     cursorLine = cursorLine,
                     bookmarks = tab.bookmarks,
-                    lineHeightSp = settings.fontSizeSp * settings.lineSpacingMultiplier,
-                    fontSizeSp = (settings.fontSizeSp * 0.85f).coerceAtLeast(9.5f),
+                    lineHeightSp = gutterLineHeightSp,
+                    fontSizeSp = gutterFontSizeSp,
                     widthDp = gutterWidthDp,
                     fontFamily = settings.fontId.family,
                     logicalLineTops = logicalLineTops,
@@ -159,12 +172,12 @@ fun EditorCanvas(
             val contentModifier = if (settings.wordWrap) {
                 Modifier
                     .weight(1f)
-                    .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 120.dp)
+                    .padding(start = 8.dp, end = 10.dp, top = 12.dp, bottom = 120.dp)
             } else {
                 Modifier
                     .weight(1f)
                     .horizontalScroll(horizontalScroll)
-                    .padding(start = 12.dp, end = 12.dp, top = 12.dp, bottom = 120.dp)
+                    .padding(start = 8.dp, end = 10.dp, top = 12.dp, bottom = 120.dp)
                     .widthIn(min = 900.dp)
             }
 
@@ -264,34 +277,37 @@ private fun LineNumberGutter(
                 fallbackHeightDp
             }
 
-            Row(
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(rowHeight)
+                    .drawBehind {
+                        if (isBookmarked) {
+                            drawRect(
+                                color = palette.bookmarkColor,
+                                topLeft = Offset(0f, 3f),
+                                size = Size(6f, (size.height - 6f).coerceAtLeast(4f)),
+                            )
+                        }
+                    }
                     .clickable { onToggleBookmark(lineNum) }
-                    .padding(horizontal = 6.dp),
-                verticalAlignment = Alignment.Top,
-                horizontalArrangement = androidx.compose.foundation.layout.Arrangement.End,
+                    .padding(start = 5.dp, end = 5.dp),
+                contentAlignment = Alignment.TopEnd,
             ) {
-                if (isBookmarked) {
-                    Box(
-                        modifier = Modifier
-                            .padding(top = 5.dp, end = 3.dp)
-                            .size(6.dp)
-                            .clip(CircleShape)
-                            .background(palette.bookmarkColor),
-                    )
-                } else {
-                    Spacer(Modifier.width(9.dp))
-                }
                 Text(
                     text = lineNum.toString(),
                     style = TextStyle(
                         fontFamily = fontFamily,
                         fontSize = fontSizeSp.sp,
                         lineHeight = lineHeightSp.sp,
-                        color = if (isActive) palette.lineNumberActive else palette.lineNumberText,
-                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isActive) {
+                            palette.lineNumberActive
+                        } else if (isBookmarked) {
+                            palette.bookmarkColor
+                        } else {
+                            palette.lineNumberText
+                        },
+                        fontWeight = if (isActive || isBookmarked) FontWeight.Bold else FontWeight.Normal,
                         textAlign = TextAlign.End,
                     ),
                     maxLines = 1,
