@@ -9,6 +9,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.core.LargeDocumentBuffer
 import com.example.core.TextOperations
 import com.example.data.local.BackupSnapshotEntity
 import com.example.data.local.ClipboardEntryEntity
@@ -20,6 +21,7 @@ import com.example.data.local.SearchHistoryEntity
 import com.example.data.local.SettingsRepository
 import com.example.data.local.SnippetEntity
 import com.example.data.local.TextForgeDatabase
+import com.example.data.model.DocumentStats
 import com.example.data.model.EditorSettings
 import com.example.data.model.EditorTabState
 import com.example.data.model.GrepLineResult
@@ -33,6 +35,9 @@ import com.example.data.model.ToolbarKeyItem
 import com.example.data.model.UndoSnapshot
 import com.example.ui.theme.EditorFontId
 import com.example.ui.theme.EditorThemeId
+import com.example.ui.theme.HighlighterSchemeId
+import com.example.ui.theme.clearCustomFontCache
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -44,7 +49,9 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 data class SearchUiState(
@@ -78,6 +85,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val settingsRepo = SettingsRepository(application)
     val fileEngine = FileEngine(application)
 
+    // Disk-safe in-memory paged buffers for files >= 140KB (e.g. 10MB – 64MB+)
+    private val largeBuffers = mutableMapOf<String, LargeDocumentBuffer>()
+
     val settings: StateFlow<EditorSettings> = settingsRepo.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, EditorSettings())
 
@@ -105,6 +115,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val _searchState = MutableStateFlow(SearchUiState())
     val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
 
+    private val _activeStats = MutableStateFlow(
+        DocumentStats(0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0)
+    )
+    val activeStats: StateFlow<DocumentStats> = _activeStats.asStateFlow()
+
     private val _toastMessages = MutableSharedFlow<String>(extraBufferCapacity = 16)
     val toastMessages: SharedFlow<String> = _toastMessages.asSharedFlow()
 
@@ -112,14 +127,30 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     val requestSaveAs: SharedFlow<EditorTabState> = _requestSaveAs.asSharedFlow()
 
     private var autoSaveJob: Job? = null
-    private var lastUndoPushTime: Long = 0L
-    private var pendingBackupTabIds = mutableSetOf<String>()
+    private var searchJob: Job? = null
+    private var statsJob: Job? = null
     private var backupJob: Job? = null
+    private var monitorJob: Job? = null
+    private var lastUndoPushTime: Long = 0L
+    private val pendingBackupTabIds = mutableSetOf<String>()
 
     init {
         viewModelScope.launch {
             seedDefaultsIfNeeded()
             restoreTabs()
+            startExternalModificationMonitor()
+        }
+    }
+
+    private fun startExternalModificationMonitor() {
+        monitorJob?.cancel()
+        monitorJob = viewModelScope.launch {
+            while (isActive) {
+                delay(5000L)
+                if (settings.value.autoCheckModified) {
+                    checkActiveFileForExternalChange(silentIfUnchanged = true)
+                }
+            }
         }
     }
 
@@ -207,14 +238,17 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val saved = dao.getAllTabsOnce()
         if (saved.isNotEmpty()) {
             val restoredTabs = saved.map { e ->
-                val text = e.content
-                val safeStart = e.selectionStart.coerceIn(0, text.length)
-                val safeEnd = e.selectionEnd.coerceIn(safeStart, text.length)
-                EditorTabState(
+                val fullText = if (e.isLargeDraft) {
+                    fileEngine.loadDraftFile(e.id) ?: e.content
+                } else {
+                    e.content
+                }
+                buildTabStateFromFullText(
                     id = e.id,
                     title = e.title,
                     uriString = e.uriString,
-                    value = TextFieldValue(text = text, selection = TextRange(safeStart, safeEnd)),
+                    fullText = fullText,
+                    originalSavedText = if (e.isLargeDraft) "" else e.originalSavedContent,
                     encoding = runCatching { TextEncoding.valueOf(e.encodingName) }.getOrDefault(TextEncoding.UTF_8),
                     lineEnding = runCatching { LineEnding.valueOf(e.lineEndingName) }.getOrDefault(LineEnding.LF),
                     language = runCatching { SyntaxLanguage.valueOf(e.languageName) }.getOrDefault(SyntaxLanguage.PLAIN_TEXT),
@@ -222,7 +256,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     isReadOnly = e.isReadOnly,
                     bookmarks = e.bookmarksCsv.split(",").mapNotNull { it.toIntOrNull() }.toSet(),
                     lastSavedAt = e.lastSavedAt,
-                    originalSavedText = e.originalSavedContent,
+                    lastKnownModifiedMs = e.lastKnownModifiedMs,
+                    lastKnownSizeBytes = e.lastKnownSizeBytes,
+                    initialSelection = TextRange(e.selectionStart, e.selectionEnd),
                 )
             }
             _workspace.update {
@@ -232,6 +268,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     isLoaded = true,
                 )
             }
+            scheduleStatsRecompute(immediate = true)
         } else {
             val welcomeTab = createWelcomeTab()
             val sampleCodeTab = createSampleKotlinTab()
@@ -242,7 +279,84 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     isLoaded = true,
                 )
             }
+            scheduleStatsRecompute(immediate = true)
             persistTabsNow()
+        }
+    }
+
+    private suspend fun buildTabStateFromFullText(
+        id: String,
+        title: String,
+        uriString: String?,
+        fullText: String,
+        originalSavedText: String,
+        encoding: TextEncoding,
+        lineEnding: LineEnding,
+        language: SyntaxLanguage,
+        isModified: Boolean = false,
+        isReadOnly: Boolean = false,
+        bookmarks: Set<Int> = emptySet(),
+        lastSavedAt: Long = System.currentTimeMillis(),
+        lastKnownModifiedMs: Long = 0L,
+        lastKnownSizeBytes: Long = -1L,
+        initialSelection: TextRange = TextRange.Zero,
+    ): EditorTabState = withContext(Dispatchers.Default) {
+        val useLarge = LargeDocumentBuffer.shouldUseLargeMode(fullText)
+        if (useLarge) {
+            val buffer = LargeDocumentBuffer(fullText)
+            largeBuffers[id] = buffer
+            val page0 = buffer.getPage(0)
+            val safeStart = initialSelection.start.coerceIn(0, page0.length)
+            val safeEnd = initialSelection.end.coerceIn(safeStart, page0.length)
+            EditorTabState(
+                id = id,
+                title = title,
+                uriString = uriString,
+                value = TextFieldValue(page0, TextRange(safeStart, safeEnd)),
+                encoding = encoding,
+                lineEnding = lineEnding,
+                language = language,
+                isModified = isModified,
+                isReadOnly = isReadOnly,
+                bookmarks = bookmarks,
+                lastSavedAt = lastSavedAt,
+                originalSavedText = "", // keep heap lean for 10MB+ files
+                lastKnownModifiedMs = lastKnownModifiedMs,
+                lastKnownSizeBytes = lastKnownSizeBytes,
+                isLargeMode = true,
+                pageIndex = 0,
+                pageCount = buffer.pageCount,
+                pageStartLine = 1,
+                totalLines = buffer.totalLines,
+                totalChars = buffer.totalChars,
+            )
+        } else {
+            largeBuffers.remove(id)
+            val safeStart = initialSelection.start.coerceIn(0, fullText.length)
+            val safeEnd = initialSelection.end.coerceIn(safeStart, fullText.length)
+            val lines = fullText.count { it == '\n' } + 1
+            EditorTabState(
+                id = id,
+                title = title,
+                uriString = uriString,
+                value = TextFieldValue(fullText, TextRange(safeStart, safeEnd)),
+                encoding = encoding,
+                lineEnding = lineEnding,
+                language = language,
+                isModified = isModified,
+                isReadOnly = isReadOnly,
+                bookmarks = bookmarks,
+                lastSavedAt = lastSavedAt,
+                originalSavedText = originalSavedText,
+                lastKnownModifiedMs = lastKnownModifiedMs,
+                lastKnownSizeBytes = lastKnownSizeBytes,
+                isLargeMode = false,
+                pageIndex = 0,
+                pageCount = 1,
+                pageStartLine = 1,
+                totalLines = lines,
+                totalChars = fullText.length,
+            )
         }
     }
 
@@ -253,19 +367,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 A fast, full-featured tabbed text & code editor built for power users.
 
 ## Quick Highlights
-- **Multi-Tab Workspace** with automatic session recovery
-- **Syntax Highlighting** for 15 languages (Kotlin, Python, JS/TS, HTML, CSS, JSON, SQL, Markdown & more)
+- **14 Curated Themes + 11 Highlighter Schemes** (Dracula, Monokai Pro, Gruvbox, Catppuccin, AMOLED & more)
+- **External Custom Fonts**: Import any `.ttf` or `.otf` font from Settings
+- **Color Picker**: Pick & insert `#HEX`, `0xAARRGGBB`, `rgb()`, `rgba()`, or `hsl()` directly from the `⋮` menu
+- **Zero-Lag 10MB–64MB+ Engine**: Automatic fast paged mode + viewport-culled line numbers
+- **Overwrite Save & Auto-Reload**: Direct overwrite to phone storage + detects changes from other apps
 - **Regex Search & Replace** + Grep All matching lines
 - **Character Encodings**: UTF-8, UTF-8 BOM, UTF-16, Shift_JIS, EUC-JP, Windows-1252, GBK, Big5
-- **Extended Keyboard Toolbar**: arrows, Home/End, Tab, smart bracket wrapping, copy/dup/del line
-- **Snippets, Clipboard History, Macros & Auto-Backups**
-- **Diff Viewer, Text Transforms & Live Markdown Preview**
+- **Snippets, Clipboard History, Macros, Diff Viewer & Live Markdown Preview**
 
 > Tip: Tap the **Preview** icon above to see this Markdown rendered cleanly, or tap **+** to open a new file!
 
 - [x] Unicode & বাংলা text editing ready — হ্যালো ওয়ার্ল্ড!
-- [ ] Open a local file from your device storage
-- [ ] Try customizing your theme & shortcut keys in Settings
+- [ ] Open a large file from your device storage
+- [ ] Try importing your own `.ttf` font in Settings
         """.trimIndent()
         return EditorTabState(
             id = UUID.randomUUID().toString(),
@@ -275,6 +390,8 @@ A fast, full-featured tabbed text & code editor built for power users.
             lineEnding = LineEnding.LF,
             language = SyntaxLanguage.MARKDOWN,
             originalSavedText = text,
+            totalLines = text.count { it == '\n' } + 1,
+            totalChars = text.length,
         )
     }
 
@@ -289,7 +406,7 @@ import kotlinx.coroutines.flow.flow
 data class Note(
     val id: Long,
     val title: String,
-    val tags: List<String> = emptyList(),
+    val accentHex: String = "#F5A524",
 )
 
 fun streamNotes(items: List<Note>): Flow<Note> = flow {
@@ -309,7 +426,59 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
             language = SyntaxLanguage.KOTLIN,
             bookmarks = setOf(7, 13),
             originalSavedText = text,
+            totalLines = text.count { it == '\n' } + 1,
+            totalChars = text.length,
         )
+    }
+
+    // ---- Large File Paging ----
+
+    private fun commitActivePageToBuffer(tab: EditorTabState) {
+        if (!tab.isLargeMode) return
+        largeBuffers[tab.id]?.updatePage(tab.pageIndex, tab.value.text)
+    }
+
+    fun switchToPage(targetPageIndex: Int) {
+        val tab = _workspace.value.activeTab ?: return
+        if (!tab.isLargeMode) return
+        val buffer = largeBuffers[tab.id] ?: return
+        val clamped = targetPageIndex.coerceIn(0, buffer.pageCount - 1)
+        if (clamped == tab.pageIndex) return
+
+        commitActivePageToBuffer(tab)
+        val nextText = buffer.getPage(clamped)
+        val startLine = buffer.getPageStartLine(clamped)
+        updateActiveTab {
+            it.copy(
+                pageIndex = clamped,
+                pageCount = buffer.pageCount,
+                pageStartLine = startLine,
+                totalLines = buffer.totalLines,
+                totalChars = buffer.totalChars,
+                value = TextFieldValue(nextText, TextRange.Zero),
+                undoStack = emptyList(),
+                redoStack = emptyList(),
+            )
+        }
+        recomputeSearch()
+        scheduleStatsRecompute(immediate = true)
+    }
+
+    fun goToPrevPage() {
+        val tab = _workspace.value.activeTab ?: return
+        if (tab.pageIndex > 0) switchToPage(tab.pageIndex - 1)
+    }
+
+    fun goToNextPage() {
+        val tab = _workspace.value.activeTab ?: return
+        if (tab.pageIndex < tab.pageCount - 1) switchToPage(tab.pageIndex + 1)
+    }
+
+    fun getFullTextForTab(tab: EditorTabState): String {
+        if (!tab.isLargeMode) return tab.value.text
+        val buf = largeBuffers[tab.id] ?: return tab.value.text
+        buf.updatePage(tab.pageIndex, tab.value.text)
+        return buf.buildFullText()
     }
 
     // ---- Tab Management ----
@@ -319,24 +488,28 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
         content: String = "",
         language: SyntaxLanguage? = null,
     ) {
-        val currentSettings = settings.value
-        val existingCount = _workspace.value.tabs.size + 1
-        val finalTitle = title ?: "untitled-$existingCount.txt"
-        val resolvedLang = language ?: SyntaxLanguage.fromFileName(finalTitle)
-        val tab = EditorTabState(
-            id = UUID.randomUUID().toString(),
-            title = finalTitle,
-            value = TextFieldValue(content),
-            encoding = currentSettings.defaultEncoding,
-            lineEnding = currentSettings.defaultLineEnding,
-            language = resolvedLang,
-            originalSavedText = content,
-        )
-        _workspace.update {
-            it.copy(tabs = it.tabs + tab, activeTabId = tab.id)
+        viewModelScope.launch {
+            val currentSettings = settings.value
+            val existingCount = _workspace.value.tabs.size + 1
+            val finalTitle = title ?: "untitled-$existingCount.txt"
+            val resolvedLang = language ?: SyntaxLanguage.fromFileName(finalTitle)
+            val tab = buildTabStateFromFullText(
+                id = UUID.randomUUID().toString(),
+                title = finalTitle,
+                uriString = null,
+                fullText = content,
+                originalSavedText = content,
+                encoding = currentSettings.defaultEncoding,
+                lineEnding = currentSettings.defaultLineEnding,
+                language = resolvedLang,
+            )
+            _workspace.update {
+                it.copy(tabs = it.tabs + tab, activeTabId = tab.id)
+            }
+            recomputeSearch()
+            scheduleStatsRecompute(immediate = true)
+            schedulePersist()
         }
-        recomputeSearch()
-        schedulePersist()
     }
 
     fun newFromTemplate(templateName: String, ext: String, language: SyntaxLanguage, content: String) {
@@ -346,11 +519,17 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
 
     fun selectTab(tabId: String) {
         if (_workspace.value.activeTabId == tabId) return
+        _workspace.value.activeTab?.let { commitActivePageToBuffer(it) }
         _workspace.update { it.copy(activeTabId = tabId) }
         recomputeSearch()
+        scheduleStatsRecompute(immediate = true)
+        if (settings.value.autoCheckModified) {
+            checkActiveFileForExternalChange(silentIfUnchanged = true)
+        }
     }
 
     fun closeTab(tabId: String) {
+        largeBuffers.remove(tabId)
         val tabs = _workspace.value.tabs
         if (tabs.size <= 1) {
             val replacement = EditorTabState(
@@ -370,12 +549,18 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
             }
             _workspace.update { it.copy(tabs = updated, activeTabId = nextActive) }
         }
-        viewModelScope.launch { dao.deleteTabById(tabId) }
+        viewModelScope.launch {
+            dao.deleteTabById(tabId)
+            fileEngine.deleteDraftFile(tabId)
+        }
         recomputeSearch()
+        scheduleStatsRecompute(immediate = true)
         schedulePersist()
     }
 
     fun closeAllTabs() {
+        val oldIds = _workspace.value.tabs.map { it.id }
+        largeBuffers.clear()
         val fresh = EditorTabState(
             id = UUID.randomUUID().toString(),
             title = "untitled-1.txt",
@@ -384,7 +569,11 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
         )
         _workspace.update { it.copy(tabs = listOf(fresh), activeTabId = fresh.id) }
         recomputeSearch()
-        viewModelScope.launch { persistTabsNow() }
+        scheduleStatsRecompute(immediate = true)
+        viewModelScope.launch {
+            oldIds.forEach { fileEngine.deleteDraftFile(it) }
+            persistTabsNow()
+        }
     }
 
     fun renameActiveTab(newName: String) {
@@ -400,7 +589,7 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
         toast("Renamed to $clean")
     }
 
-    // ---- Editor Text Changes & Undo/Redo ----
+    // ---- Editor Text Changes & Memory-Safe Undo/Redo ----
 
     fun onEditorValueChange(incoming: TextFieldValue) {
         val tab = _workspace.value.activeTab ?: return
@@ -408,7 +597,7 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
             return
         }
         val currentSettings = settings.value
-        val enhanced = if (incoming.text != tab.value.text) {
+        val enhanced = if (incoming.text != tab.value.text && incoming.text.length < 150_000) {
             TextOperations.applySmartTypingEnhancements(
                 oldValue = tab.value,
                 newValue = incoming,
@@ -427,22 +616,41 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
         forceUndoSnapshot: Boolean,
     ) {
         var textChanged = false
+        var wasLargeMode = false
         _workspace.update { state ->
             val updated = state.tabs.map { tab ->
                 if (tab.id != tabId) return@map tab
                 val changed = newValue.text != tab.value.text
                 textChanged = changed
+                wasLargeMode = tab.isLargeMode
+
+                if (changed && tab.isLargeMode) {
+                    largeBuffers[tab.id]?.updatePage(tab.pageIndex, newValue.text)
+                }
+
                 val now = System.currentTimeMillis()
-                val shouldPushUndo = changed && (forceUndoSnapshot || (now - lastUndoPushTime) > 650L || kotlin.math.abs(newValue.text.length - tab.value.text.length) > 12)
+                val shouldPushUndo = changed && (
+                    forceUndoSnapshot ||
+                        (now - lastUndoPushTime) > 700L ||
+                        kotlin.math.abs(newValue.text.length - tab.value.text.length) > 16
+                    )
                 val newUndo = if (shouldPushUndo) {
                     lastUndoPushTime = now
-                    (tab.undoStack + UndoSnapshot(tab.value.text, tab.value.selection, now)).takeLast(120)
+                    val maxSnapshots = when {
+                        tab.value.text.length > 80_000 -> 15
+                        tab.value.text.length > 25_000 -> 35
+                        else -> 80
+                    }
+                    (tab.undoStack + UndoSnapshot(tab.value.text, tab.value.selection, now)).takeLast(maxSnapshots)
                 } else {
                     tab.undoStack
                 }
+
                 tab.copy(
                     value = newValue,
-                    isModified = if (changed) newValue.text != tab.originalSavedText else tab.isModified,
+                    isModified = if (changed) {
+                        if (tab.isLargeMode) true else newValue.text != tab.originalSavedText
+                    } else tab.isModified,
                     undoStack = newUndo,
                     redoStack = if (changed) emptyList() else tab.redoStack,
                 )
@@ -454,37 +662,44 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
             if (settings.value.autoSave) {
                 schedulePersist()
             }
-            scheduleBackupSnapshot(tabId)
+            if (!wasLargeMode) {
+                scheduleBackupSnapshot(tabId)
+            }
         }
+        scheduleStatsRecompute(immediate = false)
     }
 
     fun undo() {
         val tab = _workspace.value.activeTab ?: return
         val prev = tab.undoStack.lastOrNull() ?: return
+        if (tab.isLargeMode) largeBuffers[tab.id]?.updatePage(tab.pageIndex, prev.text)
         updateActiveTab {
             it.copy(
                 value = TextFieldValue(prev.text, prev.selection),
-                isModified = prev.text != it.originalSavedText,
+                isModified = if (it.isLargeMode) true else prev.text != it.originalSavedText,
                 undoStack = it.undoStack.dropLast(1),
-                redoStack = (it.redoStack + UndoSnapshot(it.value.text, it.value.selection)).takeLast(120),
+                redoStack = (it.redoStack + UndoSnapshot(it.value.text, it.value.selection)).takeLast(60),
             )
         }
         recomputeSearch()
+        scheduleStatsRecompute(immediate = false)
         schedulePersist()
     }
 
     fun redo() {
         val tab = _workspace.value.activeTab ?: return
         val next = tab.redoStack.lastOrNull() ?: return
+        if (tab.isLargeMode) largeBuffers[tab.id]?.updatePage(tab.pageIndex, next.text)
         updateActiveTab {
             it.copy(
                 value = TextFieldValue(next.text, next.selection),
-                isModified = next.text != it.originalSavedText,
-                undoStack = (it.undoStack + UndoSnapshot(it.value.text, it.value.selection)).takeLast(120),
+                isModified = if (it.isLargeMode) true else next.text != it.originalSavedText,
+                undoStack = (it.undoStack + UndoSnapshot(it.value.text, it.value.selection)).takeLast(60),
                 redoStack = it.redoStack.dropLast(1),
             )
         }
         recomputeSearch()
+        scheduleStatsRecompute(immediate = false)
         schedulePersist()
     }
 
@@ -565,10 +780,20 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
 
     private fun updateSelectionOnly(offset: Int) {
         updateActiveTab { it.copy(value = it.value.copy(selection = TextRange(offset))) }
+        scheduleStatsRecompute(immediate = false)
     }
 
     private fun updateSelectionOnlyValue(newValue: TextFieldValue) {
         updateActiveTab { it.copy(value = newValue) }
+        scheduleStatsRecompute(immediate = false)
+    }
+
+    fun copyTextToClipboard(text: String, toastMessage: String = "Copied to clipboard") {
+        if (text.isEmpty()) return
+        val clipboard = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("TextForge", text))
+        saveClipboardEntry(text)
+        toast(toastMessage)
     }
 
     fun copySelectionOrLine() {
@@ -580,11 +805,10 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
             val (start, end) = TextOperations.currentLineBounds(value.text, value.selection.start)
             value.text.substring(start, end)
         }
-        if (textToCopy.isEmpty()) return
-        val clipboard = getApplication<Application>().getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("TextForge", textToCopy))
-        saveClipboardEntry(textToCopy)
-        toast(if (!value.selection.collapsed) "Copied selection" else "Copied line")
+        copyTextToClipboard(
+            textToCopy,
+            if (!value.selection.collapsed) "Copied selection" else "Copied line",
+        )
     }
 
     fun pasteFromSystemClipboard() {
@@ -631,29 +855,32 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
         applyValueChangeToTab(tab.id, TextOperations.insertText(tab.value, text), forceUndoSnapshot = true)
     }
 
-    // ---- File Open / Save / Encoding / Line Endings ----
+    // ---- File Open / Overwrite Save / External Modification Check ----
 
-    fun openUri(uri: Uri, forcedEncoding: TextEncoding? = null) {
+    fun openUri(uri: Uri, forcedEncoding: TextEncoding? = null, forceReload: Boolean = false) {
         viewModelScope.launch {
             _workspace.update { it.copy(isBusy = true) }
             val result = fileEngine.readUri(uri, forcedEncoding)
             result.onSuccess { doc ->
                 val existing = _workspace.value.tabs.firstOrNull { it.uriString == doc.uriString }
-                if (existing != null && forcedEncoding == null) {
+                if (existing != null && forcedEncoding == null && !forceReload) {
                     _workspace.update { it.copy(activeTabId = existing.id, isBusy = false) }
                     toast("Switched to ${doc.title}")
+                    checkActiveFileForExternalChange(silentIfUnchanged = true)
                 } else {
                     val tabId = existing?.id ?: UUID.randomUUID().toString()
-                    val newTab = EditorTabState(
+                    val newTab = buildTabStateFromFullText(
                         id = tabId,
                         title = doc.title,
                         uriString = doc.uriString,
-                        value = TextFieldValue(doc.text),
+                        fullText = doc.text,
+                        originalSavedText = doc.text,
                         encoding = doc.encoding,
                         lineEnding = doc.lineEnding,
                         language = doc.language,
                         isModified = false,
-                        originalSavedText = doc.text,
+                        lastKnownModifiedMs = doc.lastModifiedMs,
+                        lastKnownSizeBytes = doc.byteSize,
                     )
                     _workspace.update { state ->
                         val list = if (existing != null) {
@@ -663,7 +890,13 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
                         }
                         state.copy(tabs = list, activeTabId = newTab.id, isBusy = false)
                     }
-                    toast("Opened ${doc.title} (${doc.encoding.label}, ${doc.lineEnding.label})")
+                    val modeTag = if (newTab.isLargeMode) " · Fast Mode" else ""
+                    val msg = if (forceReload) {
+                        "Reloaded ${doc.title}"
+                    } else {
+                        "Opened ${doc.title} (${TextOperations.formatBytes(doc.byteSize)}, ${doc.encoding.label}$modeTag)"
+                    }
+                    toast(msg)
                 }
                 dao.upsertRecentFile(
                     RecentFileEntity(
@@ -676,6 +909,7 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
                     )
                 )
                 recomputeSearch()
+                scheduleStatsRecompute(immediate = true)
                 persistTabsNow()
             }.onFailure { err ->
                 _workspace.update { it.copy(isBusy = false) }
@@ -684,11 +918,65 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
         }
     }
 
+    fun checkActiveFileForExternalChange(silentIfUnchanged: Boolean = true) {
+        val tab = _workspace.value.activeTab ?: return
+        val uriStr = tab.uriString ?: return
+        if (tab.lastKnownModifiedMs <= 0L && tab.lastKnownSizeBytes < 0L) return
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val meta = fileEngine.queryFileMetadata(Uri.parse(uriStr))
+            val timeChanged = meta.lastModifiedMs > 0L && tab.lastKnownModifiedMs > 0L && meta.lastModifiedMs != tab.lastKnownModifiedMs
+            val sizeChanged = meta.sizeBytes >= 0L && tab.lastKnownSizeBytes >= 0L && meta.sizeBytes != tab.lastKnownSizeBytes
+            if (timeChanged || sizeChanged) {
+                withContext(Dispatchers.Main) {
+                    val liveTab = _workspace.value.tabs.firstOrNull { it.id == tab.id } ?: return@withContext
+                    if (!liveTab.isModified && settings.value.autoReloadIfClean) {
+                        openUri(Uri.parse(uriStr), forcedEncoding = liveTab.encoding, forceReload = true)
+                    } else if (!liveTab.externalChangeDetected) {
+                        _workspace.update { state ->
+                            state.copy(
+                                tabs = state.tabs.map { t ->
+                                    if (t.id == tab.id) t.copy(externalChangeDetected = true) else t
+                                }
+                            )
+                        }
+                        toast("${liveTab.title} was modified by another app")
+                    }
+                }
+            } else if (!silentIfUnchanged) {
+                toast("File is up to date")
+            }
+        }
+    }
+
+    fun reloadActiveTabFromDisk() {
+        val tab = _workspace.value.activeTab ?: return
+        val uriStr = tab.uriString ?: return
+        openUri(Uri.parse(uriStr), forcedEncoding = tab.encoding, forceReload = true)
+    }
+
+    fun dismissExternalChange() {
+        val tab = _workspace.value.activeTab ?: return
+        val uriStr = tab.uriString ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val meta = fileEngine.queryFileMetadata(Uri.parse(uriStr))
+            withContext(Dispatchers.Main) {
+                updateActiveTab {
+                    it.copy(
+                        externalChangeDetected = false,
+                        lastKnownModifiedMs = if (meta.lastModifiedMs > 0L) meta.lastModifiedMs else it.lastKnownModifiedMs,
+                        lastKnownSizeBytes = if (meta.sizeBytes >= 0L) meta.sizeBytes else it.lastKnownSizeBytes,
+                    )
+                }
+            }
+        }
+    }
+
     fun reopenActiveWithEncoding(encoding: TextEncoding) {
         val tab = _workspace.value.activeTab ?: return
         val uriStr = tab.uriString
         if (uriStr != null) {
-            openUri(Uri.parse(uriStr), forcedEncoding = encoding)
+            openUri(Uri.parse(uriStr), forcedEncoding = encoding, forceReload = true)
         } else {
             updateActiveTab { it.copy(encoding = encoding) }
             toast("Set encoding to ${encoding.label}")
@@ -741,14 +1029,17 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
 
     private fun saveTabToUri(tab: EditorTabState, uri: Uri) {
         viewModelScope.launch {
-            val res = fileEngine.writeUri(uri, tab.value.text, tab.encoding, tab.lineEnding)
-            res.onSuccess { byteCount ->
-                val displayName = fileEngine.resolveDisplayName(uri) ?: tab.title
+            _workspace.update { it.copy(isBusy = true) }
+            val fullContent = withContext(Dispatchers.Default) { getFullTextForTab(tab) }
+            val res = fileEngine.writeUri(uri, fullContent, tab.encoding, tab.lineEnding)
+            res.onSuccess { savedMeta ->
+                val displayName = savedMeta.displayName ?: tab.title
                 val lang = SyntaxLanguage.fromFileName(displayName).let {
                     if (it == SyntaxLanguage.PLAIN_TEXT) tab.language else it
                 }
                 _workspace.update { state ->
                     state.copy(
+                        isBusy = false,
                         tabs = state.tabs.map { t ->
                             if (t.id == tab.id) {
                                 t.copy(
@@ -756,8 +1047,11 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
                                     uriString = uri.toString(),
                                     language = lang,
                                     isModified = false,
+                                    externalChangeDetected = false,
                                     lastSavedAt = System.currentTimeMillis(),
-                                    originalSavedText = t.value.text,
+                                    lastKnownModifiedMs = savedMeta.lastModifiedMs,
+                                    lastKnownSizeBytes = savedMeta.sizeBytes,
+                                    originalSavedText = if (t.isLargeMode) "" else fullContent,
                                 )
                             } else t
                         }
@@ -769,15 +1063,18 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
                         title = displayName,
                         languageName = lang.name,
                         encodingName = tab.encoding.name,
-                        sizeBytes = byteCount.toLong(),
+                        sizeBytes = savedMeta.sizeBytes,
                         lastOpenedAt = System.currentTimeMillis(),
                     )
                 )
-                createManualSnapshot("Saved")
+                if (!tab.isLargeMode && fullContent.length <= 300_000) {
+                    createManualSnapshot("Saved")
+                }
                 persistTabsNow()
-                toast("Saved $displayName (${TextOperations.formatBytes(byteCount.toLong())})")
+                toast("Saved $displayName (${TextOperations.formatBytes(savedMeta.sizeBytes)})")
             }.onFailure { err ->
-                toast("Save failed: ${err.message ?: "permission denied"}")
+                _workspace.update { it.copy(isBusy = false) }
+                toast("Save failed: ${err.message ?: "permission denied — try Save As"}")
             }
         }
     }
@@ -788,13 +1085,23 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
             for (tab in _workspace.value.tabs) {
                 val uriStr = tab.uriString ?: continue
                 if (tab.isModified) {
-                    val res = fileEngine.writeUri(Uri.parse(uriStr), tab.value.text, tab.encoding, tab.lineEnding)
-                    if (res.isSuccess) {
+                    val fullContent = withContext(Dispatchers.Default) { getFullTextForTab(tab) }
+                    val res = fileEngine.writeUri(Uri.parse(uriStr), fullContent, tab.encoding, tab.lineEnding)
+                    res.onSuccess { meta ->
                         savedCount++
                         _workspace.update { state ->
                             state.copy(
                                 tabs = state.tabs.map { t ->
-                                    if (t.id == tab.id) t.copy(isModified = false, originalSavedText = t.value.text, lastSavedAt = System.currentTimeMillis()) else t
+                                    if (t.id == tab.id) {
+                                        t.copy(
+                                            isModified = false,
+                                            externalChangeDetected = false,
+                                            originalSavedText = if (t.isLargeMode) "" else fullContent,
+                                            lastSavedAt = System.currentTimeMillis(),
+                                            lastKnownModifiedMs = meta.lastModifiedMs,
+                                            lastKnownSizeBytes = meta.sizeBytes,
+                                        )
+                                    } else t
                                 }
                             )
                         }
@@ -810,8 +1117,9 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
 
     fun toggleBookmarkAtCursor() {
         val tab = _workspace.value.activeTab ?: return
-        val (line, _) = TextOperations.lineAndColumnForOffset(tab.value.text, tab.value.selection.start)
-        toggleBookmarkLine(line)
+        val (localLine, _) = TextOperations.lineAndColumnForOffset(tab.value.text, tab.value.selection.start)
+        val globalLine = if (tab.isLargeMode) tab.pageStartLine + localLine - 1 else localLine
+        toggleBookmarkLine(globalLine)
     }
 
     fun toggleBookmarkLine(line: Int) {
@@ -824,8 +1132,24 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
 
     fun jumpToLine(lineNumber: Int) {
         val tab = _workspace.value.activeTab ?: return
-        val offset = TextOperations.offsetForLine(tab.value.text, lineNumber)
-        updateSelectionOnly(offset)
+        if (tab.isLargeMode) {
+            val buffer = largeBuffers[tab.id] ?: return
+            commitActivePageToBuffer(tab)
+            val (targetPage, localLine) = buffer.locateLine(lineNumber)
+            val pageText = buffer.getPage(targetPage)
+            val offset = TextOperations.offsetForLine(pageText, localLine)
+            updateActiveTab {
+                it.copy(
+                    pageIndex = targetPage,
+                    pageStartLine = buffer.getPageStartLine(targetPage),
+                    value = TextFieldValue(pageText, TextRange(offset)),
+                )
+            }
+            scheduleStatsRecompute(immediate = true)
+        } else {
+            val offset = TextOperations.offsetForLine(tab.value.text, lineNumber)
+            updateSelectionOnly(offset)
+        }
     }
 
     fun jumpToOffset(offset: Int, length: Int = 0) {
@@ -835,7 +1159,7 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
         updateSelectionOnlyValue(tab.value.copy(selection = TextRange(safeStart, safeEnd)))
     }
 
-    // ---- Search & Replace ----
+    // ---- Background Debounced Search & Replace ----
 
     fun toggleSearchBar(showReplace: Boolean = false) {
         _searchState.update { state ->
@@ -852,6 +1176,7 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
     }
 
     fun closeSearchBar() {
+        searchJob?.cancel()
         _searchState.update { it.copy(isVisible = false, matches = emptyList(), activeMatchIndex = -1, errorMessage = null) }
     }
 
@@ -886,30 +1211,61 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
     }
 
     private fun recomputeSearch(jumpToFirst: Boolean = false) {
+        searchJob?.cancel()
         val s = _searchState.value
         val tab = _workspace.value.activeTab
         if (tab == null || s.query.isEmpty() || !s.isVisible) {
             _searchState.update { it.copy(matches = emptyList(), activeMatchIndex = -1, errorMessage = null, grepResults = emptyList()) }
             return
         }
-        val (matches, err) = TextOperations.findMatches(tab.value.text, s.query, s.ignoreCase, s.useRegex, s.wholeWord)
-        val grep = if (err == null) TextOperations.grepLines(tab.value.text, s.query, s.ignoreCase, s.useRegex, s.wholeWord) else emptyList()
-        val nextIdx = when {
-            matches.isEmpty() -> -1
-            jumpToFirst -> 0
-            s.activeMatchIndex in matches.indices -> s.activeMatchIndex
-            else -> 0
-        }
-        _searchState.update { it.copy(matches = matches, activeMatchIndex = nextIdx, errorMessage = err, grepResults = grep) }
-        if (jumpToFirst && nextIdx >= 0) {
-            val m = matches[nextIdx]
-            jumpToOffset(m.start, m.end - m.start)
+        val textSnapshot = tab.value.text
+        searchJob = viewModelScope.launch(Dispatchers.Default) {
+            delay(120L)
+            val (matches, err) = TextOperations.findMatches(textSnapshot, s.query, s.ignoreCase, s.useRegex, s.wholeWord)
+            val grep = if (err == null && textSnapshot.length <= 200_000) {
+                TextOperations.grepLines(textSnapshot, s.query, s.ignoreCase, s.useRegex, s.wholeWord)
+            } else emptyList()
+            withContext(Dispatchers.Main) {
+                val currentTab = _workspace.value.activeTab
+                if (currentTab?.id != tab.id) return@withContext
+                val nextIdx = when {
+                    matches.isEmpty() -> -1
+                    jumpToFirst -> 0
+                    s.activeMatchIndex in matches.indices -> s.activeMatchIndex
+                    else -> 0
+                }
+                _searchState.update { it.copy(matches = matches, activeMatchIndex = nextIdx, errorMessage = err, grepResults = grep) }
+                if (jumpToFirst && nextIdx >= 0) {
+                    val m = matches[nextIdx]
+                    jumpToOffset(m.start, m.end - m.start)
+                }
+            }
         }
     }
 
     fun findNext() {
         val s = _searchState.value
-        if (s.matches.isEmpty()) return
+        val tab = _workspace.value.activeTab ?: return
+        if (s.matches.isEmpty()) {
+            // In large file mode, search forward across remaining pages!
+            if (tab.isLargeMode && s.query.isNotEmpty()) {
+                val buffer = largeBuffers[tab.id] ?: return
+                commitActivePageToBuffer(tab)
+                viewModelScope.launch(Dispatchers.Default) {
+                    val found = buffer.findFirstMatchPage(
+                        s.query, s.ignoreCase, s.useRegex, s.wholeWord,
+                        startFromPage = (tab.pageIndex + 1) % buffer.pageCount,
+                    )
+                    withContext(Dispatchers.Main) {
+                        if (found != null) {
+                            switchToPage(found.first)
+                            jumpToOffset(found.second, s.query.length)
+                        } else toast("No more matches in file")
+                    }
+                }
+            }
+            return
+        }
         val next = (s.activeMatchIndex + 1) % s.matches.size
         _searchState.update { it.copy(activeMatchIndex = next) }
         val m = s.matches[next]
@@ -942,7 +1298,6 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
         val cursor = (safeStart + s.replacement.length).coerceIn(0, updatedText.length)
         applyValueChangeToTab(tab.id, TextFieldValue(updatedText, TextRange(cursor)), forceUndoSnapshot = true)
         recordSearchQuery()
-        recomputeSearch()
     }
 
     fun replaceAllMatches() {
@@ -952,6 +1307,35 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
             return
         }
         val s = _searchState.value
+        if (tab.isLargeMode) {
+            val buffer = largeBuffers[tab.id] ?: return
+            commitActivePageToBuffer(tab)
+            viewModelScope.launch(Dispatchers.Default) {
+                val (count, err) = buffer.replaceAllAcrossPages(
+                    s.query, s.replacement, s.ignoreCase, s.useRegex, s.wholeWord,
+                )
+                withContext(Dispatchers.Main) {
+                    if (err != null) {
+                        toast("Regex error: $err")
+                    } else {
+                        val pageText = buffer.getPage(tab.pageIndex)
+                        updateActiveTab {
+                            it.copy(
+                                value = TextFieldValue(pageText, TextRange.Zero),
+                                isModified = it.isModified || count > 0,
+                                totalLines = buffer.totalLines,
+                                totalChars = buffer.totalChars,
+                            )
+                        }
+                        if (count > 0) recordSearchQuery()
+                        schedulePersist()
+                        recomputeSearch()
+                        toast("Replaced $count occurrence(s) across all pages")
+                    }
+                }
+            }
+            return
+        }
         val (updated, count, err) = TextOperations.replaceAll(
             text = tab.value.text,
             query = s.query,
@@ -979,9 +1363,13 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
             toast("Tab is Read-Only")
             return
         }
-        val updated = TextOperations.applyTransform(tab.value, transform)
-        applyValueChangeToTab(tab.id, updated, forceUndoSnapshot = true)
-        toast("Applied ${transform.name.replace('_', ' ').lowercase().replaceFirstChar { it.uppercase() }}")
+        viewModelScope.launch(Dispatchers.Default) {
+            val updated = TextOperations.applyTransform(tab.value, transform)
+            withContext(Dispatchers.Main) {
+                applyValueChangeToTab(tab.id, updated, forceUndoSnapshot = true)
+                toast("Applied ${transform.name.replace('_', ' ').lowercase().replaceFirstChar { it.uppercase() }}")
+            }
+        }
     }
 
     fun runMacro(macro: MacroEntity) {
@@ -1055,7 +1443,8 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
             toast("Tab is Read-Only")
             return
         }
-        val (line, _) = TextOperations.lineAndColumnForOffset(tab.value.text, tab.value.selection.start)
+        val (localLine, _) = TextOperations.lineAndColumnForOffset(tab.value.text, tab.value.selection.start)
+        val line = if (tab.isLargeMode) tab.pageStartLine + localLine - 1 else localLine
         val expanded = TextOperations.expandSnippetPlaceholders(snippet.content, tab.title, line)
         insertAtCursor(expanded)
         toast("Inserted '${snippet.title}'")
@@ -1108,13 +1497,19 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
 
     fun createManualSnapshot(label: String = "Manual Backup") {
         val tab = _workspace.value.activeTab ?: return
+        if (tab.isLargeMode) {
+            toast("Snapshots skipped for large fast-mode files")
+            return
+        }
         viewModelScope.launch {
-            val byteSize = tab.value.text.toByteArray(Charsets.UTF_8).size
+            val content = tab.value.text
+            if (content.length > 500_000) return@launch
+            val byteSize = content.toByteArray(Charsets.UTF_8).size
             dao.insertSnapshot(
                 BackupSnapshotEntity(
                     tabId = tab.id,
                     fileTitle = tab.title,
-                    content = tab.value.text,
+                    content = content,
                     byteSize = byteSize,
                     label = label,
                 )
@@ -1126,7 +1521,7 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
 
     fun restoreSnapshot(snapshot: BackupSnapshotEntity) {
         val tab = _workspace.value.activeTab
-        if (tab != null && !tab.isReadOnly) {
+        if (tab != null && !tab.isReadOnly && !tab.isLargeMode) {
             applyValueChangeToTab(tab.id, TextFieldValue(snapshot.content), forceUndoSnapshot = true)
             toast("Restored snapshot '${snapshot.label}'")
         } else {
@@ -1139,15 +1534,50 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
         viewModelScope.launch { dao.deleteSnapshot(id) }
     }
 
-    // ---- Settings Updates ----
+    // ---- Settings & External Font Import ----
 
     fun updateTheme(themeId: EditorThemeId) = updateSettings { it.copy(themeId = themeId) }
+    fun updateHighlighterScheme(schemeId: HighlighterSchemeId) = updateSettings { it.copy(highlighterSchemeId = schemeId) }
     fun updateFont(fontId: EditorFontId) = updateSettings { it.copy(fontId = fontId) }
     fun updateFontSize(sizeSp: Float) = updateSettings { it.copy(fontSizeSp = sizeSp.coerceIn(10f, 30f)) }
     fun updateLineSpacing(mult: Float) = updateSettings { it.copy(lineSpacingMultiplier = mult.coerceIn(1.1f, 2.0f)) }
     fun updateTabSize(size: Int) = updateSettings { it.copy(tabSize = size.coerceIn(2, 8)) }
     fun updateToolbarKeys(keys: List<ToolbarKeyItem>) = updateSettings {
         it.copy(enabledToolbarKeys = keys.ifEmpty { ToolbarKeyItem.defaultOrder })
+    }
+
+    fun importExternalFont(uri: Uri) {
+        viewModelScope.launch {
+            val result = fileEngine.importExternalFont(uri)
+            result.onSuccess { (path, label) ->
+                clearCustomFontCache()
+                updateSettings {
+                    it.copy(
+                        fontId = EditorFontId.CUSTOM,
+                        customFontPath = path,
+                        customFontName = label,
+                    )
+                }
+                toast("Loaded custom font: $label")
+            }.onFailure { err ->
+                toast("Font import failed: ${err.message ?: "invalid file"}")
+            }
+        }
+    }
+
+    fun removeCustomFont() {
+        viewModelScope.launch {
+            fileEngine.clearImportedFonts()
+            clearCustomFontCache()
+            updateSettings {
+                it.copy(
+                    fontId = if (it.fontId == EditorFontId.CUSTOM) EditorFontId.JETBRAINS_MONO else it.fontId,
+                    customFontPath = null,
+                    customFontName = null,
+                )
+            }
+            toast("Removed custom font")
+        }
     }
 
     fun updateSettings(transform: (EditorSettings) -> EditorSettings) {
@@ -1158,15 +1588,43 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
 
     fun shareActiveTab() {
         val tab = _workspace.value.activeTab ?: return
-        fileEngine.shareText(tab.title, tab.value.text)
+        viewModelScope.launch(Dispatchers.Default) {
+            val text = getFullTextForTab(tab)
+            withContext(Dispatchers.Main) {
+                fileEngine.shareText(tab.title, text)
+            }
+        }
     }
 
     fun printActiveTab(activityContext: Context) {
         val tab = _workspace.value.activeTab ?: return
-        fileEngine.printDocument(activityContext, tab.title, tab.value.text)
+        viewModelScope.launch(Dispatchers.Default) {
+            val text = getFullTextForTab(tab)
+            withContext(Dispatchers.Main) {
+                fileEngine.printDocument(activityContext, tab.title, text)
+            }
+        }
     }
 
-    // ---- Persistence Internals ----
+    // ---- Persistence & Background Stats Internals ----
+
+    private fun scheduleStatsRecompute(immediate: Boolean) {
+        statsJob?.cancel()
+        val tab = _workspace.value.activeTab ?: return
+        statsJob = viewModelScope.launch(Dispatchers.Default) {
+            if (!immediate) delay(160L)
+            val computed = TextOperations.computeDocumentStats(tab.value.text, tab.value.selection, tab.encoding)
+            val adjusted = if (tab.isLargeMode) {
+                computed.copy(
+                    cursorLine = tab.pageStartLine + computed.cursorLine - 1,
+                    lines = tab.totalLines,
+                    characters = tab.totalChars,
+                    byteSize = tab.totalChars,
+                )
+            } else computed
+            _activeStats.value = adjusted
+        }
+    }
 
     private fun updateActiveTab(transform: (EditorTabState) -> EditorTabState) {
         val activeId = _workspace.value.activeTabId
@@ -1178,29 +1636,42 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
     private fun schedulePersist() {
         autoSaveJob?.cancel()
         autoSaveJob = viewModelScope.launch {
-            delay(600L)
+            delay(750L)
             persistTabsNow()
         }
     }
 
     private suspend fun persistTabsNow() {
-        val entities = _workspace.value.tabs.mapIndexed { index, tab ->
-            OpenTabEntity(
-                id = tab.id,
-                orderIndex = index,
-                title = tab.title,
-                uriString = tab.uriString,
-                content = tab.value.text,
-                originalSavedContent = tab.originalSavedText,
-                selectionStart = tab.value.selection.start,
-                selectionEnd = tab.value.selection.end,
-                encodingName = tab.encoding.name,
-                lineEndingName = tab.lineEnding.name,
-                languageName = tab.language.name,
-                isModified = tab.isModified,
-                isReadOnly = tab.isReadOnly,
-                bookmarksCsv = tab.bookmarks.sorted().joinToString(","),
-                lastSavedAt = tab.lastSavedAt,
+        val tabsSnapshot = _workspace.value.tabs
+        val entities = ArrayList<OpenTabEntity>(tabsSnapshot.size)
+        for (index in tabsSnapshot.indices) {
+            val tab = tabsSnapshot[index]
+            val isHuge = tab.isLargeMode || tab.value.text.length > 350_000
+            if (isHuge) {
+                val full = withContext(Dispatchers.Default) { getFullTextForTab(tab) }
+                fileEngine.saveDraftFile(tab.id, full)
+            }
+            entities.add(
+                OpenTabEntity(
+                    id = tab.id,
+                    orderIndex = index,
+                    title = tab.title,
+                    uriString = tab.uriString,
+                    content = if (isHuge) "" else tab.value.text,
+                    originalSavedContent = if (isHuge) "" else tab.originalSavedText,
+                    isLargeDraft = isHuge,
+                    selectionStart = tab.value.selection.start,
+                    selectionEnd = tab.value.selection.end,
+                    encodingName = tab.encoding.name,
+                    lineEndingName = tab.lineEnding.name,
+                    languageName = tab.language.name,
+                    isModified = tab.isModified,
+                    isReadOnly = tab.isReadOnly,
+                    bookmarksCsv = tab.bookmarks.sorted().joinToString(","),
+                    lastSavedAt = tab.lastSavedAt,
+                    lastKnownModifiedMs = tab.lastKnownModifiedMs,
+                    lastKnownSizeBytes = tab.lastKnownSizeBytes,
+                )
             )
         }
         dao.replaceAllTabs(entities)
@@ -1215,7 +1686,7 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
             pendingBackupTabIds.clear()
             for (id in ids) {
                 val tab = _workspace.value.tabs.firstOrNull { it.id == id } ?: continue
-                if (tab.isModified && tab.value.text.length <= 200_000) {
+                if (tab.isModified && !tab.isLargeMode && tab.value.text.length <= 200_000) {
                     dao.insertSnapshot(
                         BackupSnapshotEntity(
                             tabId = tab.id,

@@ -419,12 +419,44 @@ object TextOperations {
         encoding: TextEncoding,
     ): DocumentStats {
         val chars = text.length
-        val charsNoSpaces = text.count { !it.isWhitespace() }
-        val words = if (text.isBlank()) 0 else text.trim().split(Regex("\\s+")).size
-        val lines = if (text.isEmpty()) 1 else text.count { it == '\n' } + 1
-        val paragraphs = if (text.isBlank()) 0 else text.trim().split(Regex("\\n\\s*\\n")).count { it.isNotBlank() }
-        val byteSize = runCatching { text.toByteArray(encoding.toCharset()).size }.getOrDefault(chars)
-        val readingTime = maxOf(1, (words + 199) / 200).let { if (words == 0) 0 else it }
+        var charsNoSpaces = 0
+        var words = 0
+        var lines = 1
+        var paragraphs = 0
+        var inWord = false
+        var prevNewline = false
+        var inParagraph = false
+        for (i in 0 until chars) {
+            val ch = text[i]
+            val ws = ch.isWhitespace()
+            if (!ws) {
+                charsNoSpaces++
+                if (!inWord) {
+                    words++
+                    inWord = true
+                }
+                if (!inParagraph) {
+                    paragraphs++
+                    inParagraph = true
+                }
+                prevNewline = false
+            } else {
+                inWord = false
+                if (ch == '\n') {
+                    lines++
+                    if (prevNewline) {
+                        inParagraph = false
+                    }
+                    prevNewline = true
+                }
+            }
+        }
+        val byteSize = if (chars <= 250_000) {
+            runCatching { text.toByteArray(encoding.toCharset()).size }.getOrDefault(chars)
+        } else {
+            chars // Fast approximate byte count for huge files without cloning a 10MB+ ByteArray
+        }
+        val readingTime = if (words == 0) 0 else maxOf(1, (words + 199) / 200)
         val (line, col) = lineAndColumnForOffset(text, selection.start)
         return DocumentStats(
             characters = chars,

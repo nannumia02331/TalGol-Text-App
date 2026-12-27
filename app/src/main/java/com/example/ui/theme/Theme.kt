@@ -75,9 +75,10 @@ private fun EditorPalette.toColorScheme() = if (isDark) {
 @Composable
 fun TextForgeTheme(
     themeId: EditorThemeId = EditorThemeId.OBSIDIAN,
+    highlighterSchemeId: HighlighterSchemeId = HighlighterSchemeId.MATCH_THEME,
     content: @Composable () -> Unit,
 ) {
-    val palette = themeId.palette()
+    val palette = themeId.paletteWithHighlighter(highlighterSchemeId)
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {

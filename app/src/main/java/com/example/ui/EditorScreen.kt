@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Backup
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Colorize
 import androidx.compose.material.icons.rounded.CompareArrows
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Difference
@@ -52,6 +53,7 @@ import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayCircleOutline
 import androidx.compose.material.icons.rounded.Print
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.SaveAs
 import androidx.compose.material.icons.rounded.Search
@@ -72,6 +74,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -93,8 +96,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.example.core.TextOperations
 import com.example.data.model.EditorTabState
 import com.example.data.model.SyntaxLanguage
 import com.example.ui.components.EditorCanvas
@@ -105,6 +110,7 @@ import com.example.ui.components.SearchReplaceBar
 import com.example.ui.sheets.BackupSnapshotsSheet
 import com.example.ui.sheets.BookmarksSheet
 import com.example.ui.sheets.ClipboardHistorySheet
+import com.example.ui.sheets.ColorPickerSheet
 import com.example.ui.sheets.DiffViewerScreen
 import com.example.ui.sheets.EncodingSheet
 import com.example.ui.sheets.FilesAndTemplatesSheet
@@ -138,6 +144,7 @@ private enum class ActiveSheet {
     GREP,
     SNIPPETS,
     CLIPBOARD,
+    COLOR_PICKER,
     MACROS,
     TRANSFORMS,
     BACKUPS,
@@ -149,10 +156,12 @@ private enum class ActiveSheet {
 fun EditorScreen(viewModel: EditorViewModel) {
     val palette = LocalEditorPalette.current
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val workspace by viewModel.workspace.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
+    val stats by viewModel.activeStats.collectAsStateWithLifecycle()
     val recentFiles by viewModel.recentFiles.collectAsStateWithLifecycle()
     val snippets by viewModel.snippets.collectAsStateWithLifecycle()
     val clipboardHistory by viewModel.clipboardHistory.collectAsStateWithLifecycle()
@@ -163,6 +172,17 @@ fun EditorScreen(viewModel: EditorViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
     var activeSheet by remember { mutableStateOf(ActiveSheet.NONE) }
     var overflowExpanded by remember { mutableStateOf(false) }
+
+    // Automatically check external file modifications whenever app resumes
+    DisposableEffect(lifecycleOwner, settings.autoCheckModified) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && settings.autoCheckModified) {
+                viewModel.checkActiveFileForExternalChange(silentIfUnchanged = true)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     // Keep screen on toggle
     DisposableEffect(settings.keepScreenOn, context) {
@@ -209,7 +229,10 @@ fun EditorScreen(viewModel: EditorViewModel) {
         SettingsScreen(
             settings = settings,
             onUpdateTheme = viewModel::updateTheme,
+            onUpdateHighlighterScheme = viewModel::updateHighlighterScheme,
             onUpdateFont = viewModel::updateFont,
+            onImportExternalFont = viewModel::importExternalFont,
+            onRemoveExternalFont = viewModel::removeCustomFont,
             onUpdateFontSize = viewModel::updateFontSize,
             onUpdateLineSpacing = viewModel::updateLineSpacing,
             onUpdateTabSize = viewModel::updateTabSize,
@@ -244,10 +267,6 @@ fun EditorScreen(viewModel: EditorViewModel) {
                 CircularProgressIndicator(color = palette.primary)
             }
             return@Scaffold
-        }
-
-        val stats = remember(activeTab.value.text, activeTab.value.selection, activeTab.encoding) {
-            TextOperations.computeDocumentStats(activeTab.value.text, activeTab.value.selection, activeTab.encoding)
         }
 
         Column(
@@ -371,6 +390,8 @@ fun EditorScreen(viewModel: EditorViewModel) {
                         onToggleMarkdownPreview = viewModel::toggleMarkdownPreview,
                         onSnippets = { activeSheet = ActiveSheet.SNIPPETS },
                         onClipboard = { activeSheet = ActiveSheet.CLIPBOARD },
+                        onColorPicker = { activeSheet = ActiveSheet.COLOR_PICKER },
+                        onReloadFromDisk = viewModel::reloadActiveTabFromDisk,
                         onTransforms = { activeSheet = ActiveSheet.TRANSFORMS },
                         onMacros = { activeSheet = ActiveSheet.MACROS },
                         onDiff = { activeSheet = ActiveSheet.DIFF_SCREEN },
@@ -387,6 +408,30 @@ fun EditorScreen(viewModel: EditorViewModel) {
 
             if (workspace.isBusy) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = palette.primary)
+            }
+
+            // External File Modification Banner
+            if (activeTab.externalChangeDetected) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.primaryContainer)
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Modified by another app",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = palette.onPrimaryContainer,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = viewModel::dismissExternalChange) {
+                        Text("Keep", color = palette.onPrimaryContainer)
+                    }
+                    TextButton(onClick = viewModel::reloadActiveTabFromDisk) {
+                        Text("Reload", fontWeight = FontWeight.Bold, color = palette.primary)
+                    }
+                }
             }
 
             // Tab Strip
@@ -448,6 +493,8 @@ fun EditorScreen(viewModel: EditorViewModel) {
                                 activeMatchIndex = searchState.activeMatchIndex,
                                 onValueChange = viewModel::onEditorValueChange,
                                 onToggleBookmarkLine = viewModel::toggleBookmarkLine,
+                                onPrevPage = viewModel::goToPrevPage,
+                                onNextPage = viewModel::goToNextPage,
                             )
                         }
                     }
@@ -557,6 +604,11 @@ fun EditorScreen(viewModel: EditorViewModel) {
                 onTogglePin = viewModel::toggleClipboardPin,
                 onDelete = viewModel::deleteClipboardEntry,
                 onClearUnpinned = viewModel::clearUnpinnedClipboard,
+                onDismiss = { activeSheet = ActiveSheet.NONE },
+            )
+            ActiveSheet.COLOR_PICKER -> ColorPickerSheet(
+                onInsertCode = { code -> viewModel.insertAtCursor(code) },
+                onCopyCode = { code -> viewModel.copyTextToClipboard(code, "Copied $code") },
                 onDismiss = { activeSheet = ActiveSheet.NONE },
             )
             ActiveSheet.MACROS -> MacrosSheet(
@@ -800,6 +852,8 @@ private fun EditorOverflowMenu(
     onToggleMarkdownPreview: () -> Unit,
     onSnippets: () -> Unit,
     onClipboard: () -> Unit,
+    onColorPicker: () -> Unit,
+    onReloadFromDisk: () -> Unit,
     onTransforms: () -> Unit,
     onMacros: () -> Unit,
     onDiff: () -> Unit,
@@ -819,6 +873,9 @@ private fun EditorOverflowMenu(
     ) {
         MenuEntry("Save As…", Icons.Rounded.SaveAs) { onDismiss(); onSaveAs() }
         MenuEntry("Save All Open", Icons.Rounded.Layers) { onDismiss(); onSaveAll() }
+        if (activeTab.uriString != null) {
+            MenuEntry("Reload from Disk", Icons.Rounded.Refresh) { onDismiss(); onReloadFromDisk() }
+        }
         MenuEntry("Rename Document", Icons.Rounded.DriveFileRenameOutline) { onDismiss(); onRename() }
         HorizontalDivider(color = palette.divider)
         MenuEntry(
@@ -834,6 +891,7 @@ private fun EditorOverflowMenu(
             Icons.Rounded.Visibility,
         ) { onDismiss(); onToggleMarkdownPreview() }
         HorizontalDivider(color = palette.divider)
+        MenuEntry("Color Picker", Icons.Rounded.Colorize) { onDismiss(); onColorPicker() }
         MenuEntry("Snippets / Fixed Phrases", Icons.Rounded.TextSnippet) { onDismiss(); onSnippets() }
         MenuEntry("Clipboard History", Icons.Rounded.ContentPaste) { onDismiss(); onClipboard() }
         MenuEntry("Text Transforms", Icons.Rounded.AutoFixHigh) { onDismiss(); onTransforms() }

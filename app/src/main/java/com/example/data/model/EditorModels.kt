@@ -5,6 +5,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import com.example.ui.theme.EditorFontId
 import com.example.ui.theme.EditorThemeId
+import com.example.ui.theme.HighlighterSchemeId
 import java.nio.charset.Charset
 
 enum class SyntaxLanguage(
@@ -252,7 +253,10 @@ enum class ToolbarKeyItem(val label: String, val description: String) {
 @Immutable
 data class EditorSettings(
     val themeId: EditorThemeId = EditorThemeId.OBSIDIAN,
+    val highlighterSchemeId: HighlighterSchemeId = HighlighterSchemeId.MATCH_THEME,
     val fontId: EditorFontId = EditorFontId.JETBRAINS_MONO,
+    val customFontPath: String? = null,
+    val customFontName: String? = null,
     val fontSizeSp: Float = 14f,
     val lineSpacingMultiplier: Float = 1.45f,
     val tabSize: Int = 4,
@@ -263,6 +267,9 @@ data class EditorSettings(
     val autoIndent: Boolean = true,
     val autoCloseBrackets: Boolean = true,
     val autoSave: Boolean = true,
+    val autoCheckModified: Boolean = true,
+    val autoReloadIfClean: Boolean = true,
+    val syntaxHighlightEnabled: Boolean = true,
     val showExtendedToolbar: Boolean = true,
     val showStatusBar: Boolean = true,
     val keepScreenOn: Boolean = false,
@@ -296,6 +303,17 @@ data class EditorTabState(
     val undoStack: List<UndoSnapshot> = emptyList(),
     val redoStack: List<UndoSnapshot> = emptyList(),
     val originalSavedText: String = "",
+    // External modification tracking
+    val lastKnownModifiedMs: Long = 0L,
+    val lastKnownSizeBytes: Long = -1L,
+    val externalChangeDetected: Boolean = false,
+    // High-speed paged editing for large files (>150KB, e.g. 10MB–64MB)
+    val isLargeMode: Boolean = false,
+    val pageIndex: Int = 0,
+    val pageCount: Int = 1,
+    val pageStartLine: Int = 1,
+    val totalLines: Int = 1,
+    val totalChars: Int = 0,
 ) {
     val canUndo: Boolean get() = undoStack.isNotEmpty()
     val canRedo: Boolean get() = redoStack.isNotEmpty()

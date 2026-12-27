@@ -1,5 +1,6 @@
 package com.example.ui.theme
 
+import android.graphics.Typeface
 import androidx.compose.material3.Typography
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
@@ -7,6 +8,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.example.R
+import java.io.File
 
 val PlusJakartaSans = FontFamily(
     Font(R.font.plus_jakarta_sans, FontWeight.Normal),
@@ -33,6 +35,28 @@ enum class EditorFontId(val displayName: String, val family: FontFamily) {
     SYSTEM_MONO("System Mono", FontFamily.Monospace),
     SANS_SERIF("Plus Jakarta Sans", PlusJakartaSans),
     SERIF("Classic Serif", FontFamily.Serif),
+    CUSTOM("Custom Font", JetBrainsMono),
+}
+
+private val customFontCache = mutableMapOf<String, FontFamily>()
+
+fun resolveEditorFontFamily(fontId: EditorFontId, customFontPath: String?): FontFamily {
+    if (fontId != EditorFontId.CUSTOM || customFontPath.isNullOrBlank()) {
+        return fontId.family
+    }
+    customFontCache[customFontPath]?.let { return it }
+    val file = File(customFontPath)
+    if (!file.exists() || !file.canRead()) return JetBrainsMono
+    return runCatching {
+        val typeface = Typeface.createFromFile(file)
+        val family = FontFamily(typeface)
+        customFontCache[customFontPath] = family
+        family
+    }.getOrDefault(JetBrainsMono)
+}
+
+fun clearCustomFontCache() {
+    customFontCache.clear()
 }
 
 val AppTypography = Typography(

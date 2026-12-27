@@ -11,6 +11,7 @@ data class OpenTabEntity(
     val uriString: String?,
     val content: String,
     val originalSavedContent: String,
+    val isLargeDraft: Boolean = false,
     val selectionStart: Int,
     val selectionEnd: Int,
     val encodingName: String,
@@ -20,6 +21,8 @@ data class OpenTabEntity(
     val isReadOnly: Boolean,
     val bookmarksCsv: String,
     val lastSavedAt: Long,
+    val lastKnownModifiedMs: Long = 0L,
+    val lastKnownSizeBytes: Long = -1L,
 )
 
 @Entity(tableName = "recent_files")

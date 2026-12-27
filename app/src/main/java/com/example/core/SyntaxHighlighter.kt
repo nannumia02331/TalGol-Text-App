@@ -18,6 +18,7 @@ class SyntaxVisualTransformation(
     private val searchMatches: List<SearchMatch> = emptyList(),
     private val activeMatchIndex: Int = -1,
     private val showInvisibleSymbols: Boolean = false,
+    private val enabled: Boolean = true,
 ) : VisualTransformation {
 
     override fun filter(text: AnnotatedString): TransformedText {
@@ -26,8 +27,8 @@ class SyntaxVisualTransformation(
 
         val builder = AnnotatedString.Builder(raw)
 
-        // Apply syntax highlighting only within performance ceiling
-        if (language != SyntaxLanguage.PLAIN_TEXT && raw.length <= MAX_HIGHLIGHT_CHARS) {
+        // Apply syntax highlighting only when enabled and within fast frame-budget ceiling
+        if (enabled && language != SyntaxLanguage.PLAIN_TEXT && raw.length <= MAX_HIGHLIGHT_CHARS) {
             applySyntaxSpans(builder, raw, language, palette)
         }
 
@@ -45,14 +46,20 @@ class SyntaxVisualTransformation(
             }
         }
 
-        // Overlay search matches
-        searchMatches.forEachIndexed { index, match ->
+        // Overlay search matches (cap at 500 visible highlights so rendering stays instant)
+        val visibleLimit = minOf(searchMatches.size, 500)
+        for (index in 0 until visibleLimit) {
+            val match = searchMatches[index]
             val start = match.start.coerceIn(0, raw.length)
             val end = match.end.coerceIn(start, raw.length)
             if (end > start) {
                 val bg = if (index == activeMatchIndex) palette.activeMatchHighlight else palette.matchHighlight
                 builder.addStyle(
-                    SpanStyle(background = bg, color = palette.textPrimary, fontWeight = if (index == activeMatchIndex) FontWeight.Bold else FontWeight.Normal),
+                    SpanStyle(
+                        background = bg,
+                        color = palette.textPrimary,
+                        fontWeight = if (index == activeMatchIndex) FontWeight.Bold else FontWeight.Normal,
+                    ),
                     start,
                     end,
                 )
@@ -63,7 +70,7 @@ class SyntaxVisualTransformation(
     }
 
     companion object {
-        const val MAX_HIGHLIGHT_CHARS = 120_000
+        const val MAX_HIGHLIGHT_CHARS = 45_000
 
         private val TRAILING_SPACE_REGEX = Regex("""[ \t]+(?=\n|$)""")
 
