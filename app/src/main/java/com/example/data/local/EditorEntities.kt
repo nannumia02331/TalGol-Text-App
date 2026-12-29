@@ -82,3 +82,14 @@ data class SearchHistoryEntity(
     @PrimaryKey val query: String,
     val lastUsedAt: Long = System.currentTimeMillis(),
 )
+
+@Entity(tableName = "templates")
+data class TemplateEntity(
+    @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    val name: String,
+    val ext: String,
+    val languageName: String,
+    val description: String = "",
+    val content: String,
+    val createdAt: Long = System.currentTimeMillis(),
+)

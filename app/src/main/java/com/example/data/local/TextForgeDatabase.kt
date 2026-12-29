@@ -14,8 +14,9 @@ import androidx.room.RoomDatabase
         BackupSnapshotEntity::class,
         MacroEntity::class,
         SearchHistoryEntity::class,
+        TemplateEntity::class,
     ],
-    version = 2,
+    version = 3,
     exportSchema = false,
 )
 abstract class TextForgeDatabase : RoomDatabase() {

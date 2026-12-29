@@ -120,4 +120,20 @@ interface EditorDao {
 
     @Query("DELETE FROM search_history")
     suspend fun clearSearchHistory()
+
+    // Quick Templates
+    @Query("SELECT * FROM templates ORDER BY createdAt ASC, id ASC")
+    fun observeTemplates(): Flow<List<TemplateEntity>>
+
+    @Query("SELECT COUNT(*) FROM templates")
+    suspend fun countTemplates(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTemplate(template: TemplateEntity): Long
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTemplates(templates: List<TemplateEntity>)
+
+    @Query("DELETE FROM templates WHERE id = :id")
+    suspend fun deleteTemplate(id: Long)
 }

@@ -163,6 +163,7 @@ fun EditorScreen(viewModel: EditorViewModel) {
     val searchState by viewModel.searchState.collectAsStateWithLifecycle()
     val stats by viewModel.activeStats.collectAsStateWithLifecycle()
     val recentFiles by viewModel.recentFiles.collectAsStateWithLifecycle()
+    val templates by viewModel.templates.collectAsStateWithLifecycle()
     val snippets by viewModel.snippets.collectAsStateWithLifecycle()
     val clipboardHistory by viewModel.clipboardHistory.collectAsStateWithLifecycle()
     val snapshots by viewModel.allSnapshots.collectAsStateWithLifecycle()
@@ -527,12 +528,19 @@ fun EditorScreen(viewModel: EditorViewModel) {
         // ---- Modal Bottom Sheets & Dialogs ----
         when (activeSheet) {
             ActiveSheet.FILES_TEMPLATES -> FilesAndTemplatesSheet(
+                templates = templates,
                 recentFiles = recentFiles,
+                currentTabTitle = activeTab.title,
+                currentTabLanguage = activeTab.language,
+                currentTabContent = activeTab.value.text,
                 onOpenDeviceFile = { openDocLauncher.launch(arrayOf("text/*", "application/json", "application/xml", "*/*")) },
+                onNewBlankTab = { viewModel.newTab() },
                 onOpenRecent = { viewModel.openUri(Uri.parse(it.uriString)) },
                 onTogglePinRecent = viewModel::toggleRecentPinned,
                 onRemoveRecent = viewModel::removeRecentFile,
-                onCreateFromTemplate = { tpl -> viewModel.newFromTemplate(tpl.name, tpl.ext, tpl.language, tpl.content) },
+                onOpenTemplate = viewModel::newFromTemplateEntity,
+                onCreateTemplate = viewModel::saveTemplate,
+                onDeleteTemplate = viewModel::deleteTemplate,
                 onDismiss = { activeSheet = ActiveSheet.NONE },
             )
             ActiveSheet.TAB_SWITCHER -> TabSwitcherSheet(

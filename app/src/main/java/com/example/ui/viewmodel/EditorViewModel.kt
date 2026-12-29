@@ -20,6 +20,7 @@ import com.example.data.local.RecentFileEntity
 import com.example.data.local.SearchHistoryEntity
 import com.example.data.local.SettingsRepository
 import com.example.data.local.SnippetEntity
+import com.example.data.local.TemplateEntity
 import com.example.data.local.TextForgeDatabase
 import com.example.data.model.DocumentStats
 import com.example.data.model.EditorSettings
@@ -85,7 +86,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val settingsRepo = SettingsRepository(application)
     val fileEngine = FileEngine(application)
 
-    // Disk-safe in-memory paged buffers for files >= 140KB (e.g. 10MB – 64MB+)
+    // Disk-safe in-memory paged buffers for files >= 50KB / 1000 lines (e.g. 10MB – 64MB+)
     private val largeBuffers = mutableMapOf<String, LargeDocumentBuffer>()
 
     val settings: StateFlow<EditorSettings> = settingsRepo.settingsFlow
@@ -95,6 +96,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val snippets: StateFlow<List<SnippetEntity>> = dao.observeSnippets()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val templates: StateFlow<List<TemplateEntity>> = dao.observeTemplates()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val clipboardHistory: StateFlow<List<ClipboardEntryEntity>> = dao.observeClipboardHistory()
@@ -228,6 +232,41 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                         findPattern = "",
                         replacePattern = "",
                         transformName = TextTransform.JSON_FORMAT.name,
+                    ),
+                )
+            )
+        }
+        if (dao.countTemplates() == 0) {
+            dao.insertTemplates(
+                listOf(
+                    TemplateEntity(name = "note", ext = "txt", languageName = SyntaxLanguage.PLAIN_TEXT.name, description = "Blank plain text", content = ""),
+                    TemplateEntity(
+                        name = "readme", ext = "md", languageName = SyntaxLanguage.MARKDOWN.name, description = "Markdown document",
+                        content = "# Title\n\nWrite your notes here.\n\n## Checklist\n- [ ] Item 1\n- [ ] Item 2\n",
+                    ),
+                    TemplateEntity(
+                        name = "Main", ext = "kt", languageName = SyntaxLanguage.KOTLIN.name, description = "Kotlin script",
+                        content = "fun main() {\n    println(\"Hello, TextForge!\")\n}\n",
+                    ),
+                    TemplateEntity(
+                        name = "script", ext = "py", languageName = SyntaxLanguage.PYTHON.name, description = "Python script",
+                        content = "def main():\n    print(\"Hello, TextForge!\")\n\nif __name__ == \"__main__\":\n    main()\n",
+                    ),
+                    TemplateEntity(
+                        name = "index", ext = "html", languageName = SyntaxLanguage.HTML.name, description = "HTML5 boilerplate",
+                        content = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\">\n  <title>Page</title>\n</head>\n<body>\n  <h1>Hello World</h1>\n</body>\n</html>\n",
+                    ),
+                    TemplateEntity(
+                        name = "config", ext = "json", languageName = SyntaxLanguage.JSON.name, description = "JSON config file",
+                        content = "{\n  \"app\": \"TextForge\",\n  \"version\": 1,\n  \"features\": [\"tabs\", \"regex\", \"encodings\"]\n}\n",
+                    ),
+                    TemplateEntity(
+                        name = "query", ext = "sql", languageName = SyntaxLanguage.SQL.name, description = "SQL query template",
+                        content = "SELECT id, title, updated_at\nFROM notes\nWHERE archived = FALSE\nORDER BY updated_at DESC\nLIMIT 25;\n",
+                    ),
+                    TemplateEntity(
+                        name = "deploy", ext = "sh", languageName = SyntaxLanguage.BASH.name, description = "Bash shell script",
+                        content = "#!/usr/bin/env bash\nset -euo pipefail\n\necho \"Running task...\"\n",
                     ),
                 )
             )
@@ -517,6 +556,42 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
         toast("Created $templateName.$ext")
     }
 
+    fun newFromTemplateEntity(template: TemplateEntity) {
+        val lang = runCatching { SyntaxLanguage.valueOf(template.languageName) }
+            .getOrDefault(SyntaxLanguage.fromFileName("${template.name}.${template.ext}"))
+        newFromTemplate(template.name, template.ext, lang, template.content)
+    }
+
+    fun saveTemplate(
+        name: String,
+        ext: String,
+        language: SyntaxLanguage,
+        description: String,
+        content: String,
+    ) {
+        val cleanName = name.trim().substringBeforeLast('.').ifEmpty { "template" }
+        val cleanExt = ext.trim().trimStart('.').ifEmpty { "txt" }
+        viewModelScope.launch {
+            dao.insertTemplate(
+                TemplateEntity(
+                    name = cleanName,
+                    ext = cleanExt,
+                    languageName = language.name,
+                    description = description.trim().ifEmpty { "${language.displayName} template" },
+                    content = content,
+                )
+            )
+            toast("Saved template $cleanName.$cleanExt")
+        }
+    }
+
+    fun deleteTemplate(id: Long) {
+        viewModelScope.launch {
+            dao.deleteTemplate(id)
+            toast("Template deleted")
+        }
+    }
+
     fun selectTab(tabId: String) {
         if (_workspace.value.activeTabId == tabId) return
         _workspace.value.activeTab?.let { commitActivePageToBuffer(it) }
@@ -597,7 +672,7 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
             return
         }
         val currentSettings = settings.value
-        val enhanced = if (incoming.text != tab.value.text && incoming.text.length < 150_000) {
+        val enhanced = if (incoming.text != tab.value.text && incoming.text.length < 50_000) {
             TextOperations.applySmartTypingEnhancements(
                 oldValue = tab.value,
                 newValue = incoming,
@@ -631,15 +706,15 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
                 val now = System.currentTimeMillis()
                 val shouldPushUndo = changed && (
                     forceUndoSnapshot ||
-                        (now - lastUndoPushTime) > 700L ||
+                        (now - lastUndoPushTime) > 1200L ||
                         kotlin.math.abs(newValue.text.length - tab.value.text.length) > 16
                     )
                 val newUndo = if (shouldPushUndo) {
                     lastUndoPushTime = now
                     val maxSnapshots = when {
-                        tab.value.text.length > 80_000 -> 15
-                        tab.value.text.length > 25_000 -> 35
-                        else -> 80
+                        tab.value.text.length > 20_000 -> 12
+                        tab.value.text.length > 10_000 -> 25
+                        else -> 60
                     }
                     (tab.undoStack + UndoSnapshot(tab.value.text, tab.value.selection, now)).takeLast(maxSnapshots)
                 } else {
@@ -1612,7 +1687,7 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
         statsJob?.cancel()
         val tab = _workspace.value.activeTab ?: return
         statsJob = viewModelScope.launch(Dispatchers.Default) {
-            if (!immediate) delay(160L)
+            if (!immediate) delay(450L)
             val computed = TextOperations.computeDocumentStats(tab.value.text, tab.value.selection, tab.encoding)
             val adjusted = if (tab.isLargeMode) {
                 computed.copy(
@@ -1646,7 +1721,7 @@ fun streamNotes(items: List<Note>): Flow<Note> = flow {
         val entities = ArrayList<OpenTabEntity>(tabsSnapshot.size)
         for (index in tabsSnapshot.indices) {
             val tab = tabsSnapshot[index]
-            val isHuge = tab.isLargeMode || tab.value.text.length > 350_000
+            val isHuge = tab.isLargeMode || tab.value.text.length > 200_000
             if (isHuge) {
                 val full = withContext(Dispatchers.Default) { getFullTextForTab(tab) }
                 fileEngine.saveDraftFile(tab.id, full)

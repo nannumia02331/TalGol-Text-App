@@ -12,6 +12,24 @@ import com.example.data.model.SearchMatch
 import com.example.data.model.SyntaxLanguage
 import com.example.ui.theme.EditorPalette
 
+/**
+ * Ultra-fast O(1) VisualTransformation that serves a precomputed AnnotatedString
+ * built on Dispatchers.Default. Zero regex work ever executes on the UI thread during typing.
+ */
+class PrecomputedSyntaxTransformation(
+    private val cachedRaw: String,
+    private val cachedStyled: AnnotatedString,
+) : VisualTransformation {
+    override fun filter(text: AnnotatedString): TransformedText {
+        val raw = text.text
+        return if (raw == cachedRaw && raw.length == cachedStyled.length) {
+            TransformedText(cachedStyled, OffsetMapping.Identity)
+        } else {
+            TransformedText(text, OffsetMapping.Identity)
+        }
+    }
+}
+
 class SyntaxVisualTransformation(
     private val language: SyntaxLanguage,
     private val palette: EditorPalette,
@@ -24,53 +42,76 @@ class SyntaxVisualTransformation(
     override fun filter(text: AnnotatedString): TransformedText {
         val raw = text.text
         if (raw.isEmpty()) return TransformedText(text, OffsetMapping.Identity)
-
-        val builder = AnnotatedString.Builder(raw)
-
-        // Apply syntax highlighting only when enabled and within fast frame-budget ceiling
-        if (enabled && language != SyntaxLanguage.PLAIN_TEXT && raw.length <= MAX_HIGHLIGHT_CHARS) {
-            applySyntaxSpans(builder, raw, language, palette)
-        }
-
-        // Subtle highlight for tabs/trailing spaces when enabled (strictly non-length-changing!)
-        if (showInvisibleSymbols && raw.length <= MAX_HIGHLIGHT_CHARS) {
-            val tabBg = palette.primary.copy(alpha = 0.14f)
-            val trailingBg = palette.error.copy(alpha = 0.20f)
-            var idx = raw.indexOf('\t')
-            while (idx >= 0) {
-                builder.addStyle(SpanStyle(background = tabBg), idx, idx + 1)
-                idx = raw.indexOf('\t', idx + 1)
-            }
-            TRAILING_SPACE_REGEX.findAll(raw).forEach { m ->
-                builder.addStyle(SpanStyle(background = trailingBg), m.range.first, m.range.last + 1)
-            }
-        }
-
-        // Overlay search matches (cap at 500 visible highlights so rendering stays instant)
-        val visibleLimit = minOf(searchMatches.size, 500)
-        for (index in 0 until visibleLimit) {
-            val match = searchMatches[index]
-            val start = match.start.coerceIn(0, raw.length)
-            val end = match.end.coerceIn(start, raw.length)
-            if (end > start) {
-                val bg = if (index == activeMatchIndex) palette.activeMatchHighlight else palette.matchHighlight
-                builder.addStyle(
-                    SpanStyle(
-                        background = bg,
-                        color = palette.textPrimary,
-                        fontWeight = if (index == activeMatchIndex) FontWeight.Bold else FontWeight.Normal,
-                    ),
-                    start,
-                    end,
-                )
-            }
-        }
-
-        return TransformedText(builder.toAnnotatedString(), OffsetMapping.Identity)
+        return TransformedText(
+            computeAnnotatedSyntax(
+                raw = raw,
+                language = language,
+                palette = palette,
+                searchMatches = searchMatches,
+                activeMatchIndex = activeMatchIndex,
+                showInvisibleSymbols = showInvisibleSymbols,
+                enabled = enabled,
+            ),
+            OffsetMapping.Identity,
+        )
     }
 
     companion object {
-        const val MAX_HIGHLIGHT_CHARS = 45_000
+        const val MAX_HIGHLIGHT_CHARS = 35_000
+
+        /**
+         * Builds the syntax-highlighted + search-highlighted AnnotatedString safely off the UI thread.
+         */
+        fun computeAnnotatedSyntax(
+            raw: String,
+            language: SyntaxLanguage,
+            palette: EditorPalette,
+            searchMatches: List<SearchMatch> = emptyList(),
+            activeMatchIndex: Int = -1,
+            showInvisibleSymbols: Boolean = false,
+            enabled: Boolean = true,
+        ): AnnotatedString {
+            if (raw.isEmpty()) return AnnotatedString("")
+            val builder = AnnotatedString.Builder(raw)
+
+            if (enabled && language != SyntaxLanguage.PLAIN_TEXT && raw.length <= MAX_HIGHLIGHT_CHARS) {
+                applySyntaxSpans(builder, raw, language, palette)
+            }
+
+            if (showInvisibleSymbols && raw.length <= MAX_HIGHLIGHT_CHARS) {
+                val tabBg = palette.primary.copy(alpha = 0.14f)
+                val trailingBg = palette.error.copy(alpha = 0.20f)
+                var idx = raw.indexOf('\t')
+                while (idx >= 0) {
+                    builder.addStyle(SpanStyle(background = tabBg), idx, idx + 1)
+                    idx = raw.indexOf('\t', idx + 1)
+                }
+                TRAILING_SPACE_REGEX.findAll(raw).forEach { m ->
+                    builder.addStyle(SpanStyle(background = trailingBg), m.range.first, m.range.last + 1)
+                }
+            }
+
+            val visibleLimit = minOf(searchMatches.size, 500)
+            for (index in 0 until visibleLimit) {
+                val match = searchMatches[index]
+                val start = match.start.coerceIn(0, raw.length)
+                val end = match.end.coerceIn(start, raw.length)
+                if (end > start) {
+                    val bg = if (index == activeMatchIndex) palette.activeMatchHighlight else palette.matchHighlight
+                    builder.addStyle(
+                        SpanStyle(
+                            background = bg,
+                            color = palette.textPrimary,
+                            fontWeight = if (index == activeMatchIndex) FontWeight.Bold else FontWeight.Normal,
+                        ),
+                        start,
+                        end,
+                    )
+                }
+            }
+
+            return builder.toAnnotatedString()
+        }
 
         private val TRAILING_SPACE_REGEX = Regex("""[ \t]+(?=\n|$)""")
 

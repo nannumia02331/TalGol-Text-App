@@ -1,7 +1,6 @@
 package com.example.ui.components
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -33,7 +32,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,22 +48,85 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.core.PrecomputedSyntaxTransformation
 import com.example.core.SyntaxVisualTransformation
 import com.example.core.TextOperations
 import com.example.data.model.EditorSettings
 import com.example.data.model.EditorTabState
 import com.example.data.model.SearchMatch
+import com.example.data.model.SyntaxLanguage
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.LocalEditorPalette
 import com.example.ui.theme.resolveEditorFontFamily
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+
+/**
+ * Plain non-snapshot holder for [TextLayoutResult] and cached logical line vertical offsets.
+ * Storing layout outside Compose state prevents an extra full recomposition pass on every keystroke.
+ */
+private class EditorLayoutCache {
+    var layout: TextLayoutResult? = null
+    private var cachedForLayout: TextLayoutResult? = null
+    private var cachedLineCount: Int = -1
+    var lineTops: FloatArray? = null
+    var lineBottoms: FloatArray? = null
+
+    fun ensureLineOffsets(currentLayout: TextLayoutResult?, lineCount: Int): Pair<FloatArray, FloatArray>? {
+        val l = currentLayout ?: return null
+        if (l.lineCount == 0 || lineCount <= 0) return null
+        val topsExisting = lineTops
+        val bottomsExisting = lineBottoms
+        if (cachedForLayout === l && cachedLineCount == lineCount && topsExisting != null && bottomsExisting != null) {
+            return topsExisting to bottomsExisting
+        }
+        val text = l.layoutInput.text.text
+        val tops = FloatArray(lineCount)
+        val bottoms = FloatArray(lineCount)
+        var lineIdx = 0
+        var charIdx = 0
+        val maxLayoutOffset = (text.length - 1).coerceAtLeast(0)
+        while (lineIdx < lineCount) {
+            val safe = charIdx.coerceAtMost(maxLayoutOffset)
+            val vLine = l.getLineForOffset(safe)
+            tops[lineIdx] = l.getLineTop(vLine)
+            bottoms[lineIdx] = l.getLineBottom(vLine)
+            val nextNl = text.indexOf('\n', charIdx)
+            if (nextNl < 0) break
+            charIdx = nextNl + 1
+            lineIdx++
+        }
+        cachedForLayout = l
+        cachedLineCount = lineCount
+        lineTops = tops
+        lineBottoms = bottoms
+        return tops to bottoms
+    }
+}
+
+private class GutterMeasureCache {
+    val normal = HashMap<Int, TextLayoutResult>(128)
+    val active = HashMap<Int, TextLayoutResult>(8)
+    val bookmark = HashMap<Int, TextLayoutResult>(16)
+
+    fun clear() {
+        normal.clear()
+        active.clear()
+        bookmark.clear()
+    }
+}
 
 @Composable
 fun EditorCanvas(
@@ -79,26 +143,26 @@ fun EditorCanvas(
     val palette = LocalEditorPalette.current
     val verticalScroll = rememberScrollState()
     val horizontalScroll = rememberScrollState()
-    var textLayoutResult by remember(tab.id, tab.pageIndex) { mutableStateOf<TextLayoutResult?>(null) }
+    val layoutCache = remember(tab.id, tab.pageIndex) { EditorLayoutCache() }
+    var measuredContentHeightPx by remember(tab.id, tab.pageIndex) { mutableFloatStateOf(0f) }
 
     val resolvedFont = remember(settings.fontId, settings.customFontPath) {
         resolveEditorFontFamily(settings.fontId, settings.customFontPath)
     }
 
-    val lineCount = remember(tab.value.text) {
-        val t = tab.value.text
+    val rawText = tab.value.text
+    val lineCount = remember(rawText) {
         var c = 1
-        for (i in t.indices) {
-            if (t[i] == '\n') c++
+        for (i in rawText.indices) {
+            if (rawText[i] == '\n') c++
         }
         c
     }
-    val localCursorLine = remember(tab.value.text, tab.value.selection.start) {
-        val text = tab.value.text
-        val end = tab.value.selection.start.coerceIn(0, text.length)
+    val localCursorLine = remember(rawText, tab.value.selection.start) {
+        val end = tab.value.selection.start.coerceIn(0, rawText.length)
         var line = 1
         for (i in 0 until end) {
-            if (text[i] == '\n') line++
+            if (rawText[i] == '\n') line++
         }
         line
     }
@@ -114,7 +178,20 @@ fun EditorCanvas(
         )
     }
 
-    val visualTransformation = remember(
+    // Off-UI-thread syntax highlighting so typing never stalls the main thread
+    val needsHighlighting = (settings.syntaxHighlightEnabled && tab.language != SyntaxLanguage.PLAIN_TEXT) ||
+        settings.showInvisibleSymbols ||
+        searchMatches.isNotEmpty()
+
+    var cachedSyntaxPair by remember(tab.id, tab.pageIndex, tab.language, palette) {
+        mutableStateOf<Pair<String, AnnotatedString>?>(null)
+    }
+
+    // Small documents highlight instantaneously on initial load; larger docs debounce while typing
+    LaunchedEffect(
+        tab.id,
+        tab.pageIndex,
+        rawText,
         tab.language,
         palette,
         searchMatches,
@@ -122,14 +199,41 @@ fun EditorCanvas(
         settings.showInvisibleSymbols,
         settings.syntaxHighlightEnabled,
     ) {
-        SyntaxVisualTransformation(
-            language = tab.language,
-            palette = palette,
-            searchMatches = searchMatches,
-            activeMatchIndex = activeMatchIndex,
-            showInvisibleSymbols = settings.showInvisibleSymbols,
-            enabled = settings.syntaxHighlightEnabled,
-        )
+        if (!needsHighlighting || rawText.isEmpty()) {
+            cachedSyntaxPair = null
+            return@LaunchedEffect
+        }
+        val debounceMs = when {
+            cachedSyntaxPair == null -> 0L
+            rawText.length <= 4_000 -> 0L
+            rawText.length <= 15_000 -> 45L
+            else -> 110L
+        }
+        if (debounceMs > 0L) delay(debounceMs)
+        val styled = withContext(Dispatchers.Default) {
+            SyntaxVisualTransformation.computeAnnotatedSyntax(
+                raw = rawText,
+                language = tab.language,
+                palette = palette,
+                searchMatches = searchMatches,
+                activeMatchIndex = activeMatchIndex,
+                showInvisibleSymbols = settings.showInvisibleSymbols,
+                enabled = settings.syntaxHighlightEnabled,
+            )
+        }
+        cachedSyntaxPair = rawText to styled
+    }
+
+    val visualTransformation: VisualTransformation = remember(
+        needsHighlighting,
+        cachedSyntaxPair,
+    ) {
+        val pair = cachedSyntaxPair
+        if (!needsHighlighting || pair == null) {
+            VisualTransformation.None
+        } else {
+            PrecomputedSyntaxTransformation(pair.first, pair.second)
+        }
     }
 
     val selectionColors = remember(palette.primary, palette.selectionHighlight) {
@@ -181,27 +285,8 @@ fun EditorCanvas(
         )
     }
 
-    // Track exact vertical start offsets of logical lines cheaply using TextLayoutResult
-    val logicalLineOffsets = remember(textLayoutResult, lineCount) {
-        val layout = textLayoutResult ?: return@remember null
-        val text = layout.layoutInput.text.text
-        if (layout.lineCount == 0) return@remember null
-        val tops = FloatArray(lineCount)
-        val bottoms = FloatArray(lineCount)
-        var lineIdx = 0
-        var charIdx = 0
-        val maxLayoutOffset = (text.length - 1).coerceAtLeast(0)
-        while (lineIdx < lineCount) {
-            val safe = charIdx.coerceAtMost(maxLayoutOffset)
-            val vLine = layout.getLineForOffset(safe)
-            tops[lineIdx] = layout.getLineTop(vLine)
-            bottoms[lineIdx] = layout.getLineBottom(vLine)
-            val nextNl = text.indexOf('\n', charIdx)
-            if (nextNl < 0) break
-            charIdx = nextNl + 1
-            lineIdx++
-        }
-        tops to bottoms
+    val gutterCache = remember(normalLineStyle, activeLineStyle, bookmarkLineStyle) {
+        GutterMeasureCache()
     }
 
     val fallbackLineHeightPx = with(density) { gutterLineHeightSp.sp.toPx() }
@@ -240,28 +325,26 @@ fun EditorCanvas(
                     .verticalScroll(verticalScroll),
             ) {
                 if (settings.showLineNumbers) {
-                    val totalHeightPx = remember(logicalLineOffsets, lineCount, fallbackLineHeightPx) {
-                        val bottoms = logicalLineOffsets?.second
-                        if (bottoms != null && bottoms.isNotEmpty() && bottoms.last() > 0f) {
-                            bottoms.last()
-                        } else {
-                            lineCount * fallbackLineHeightPx
-                        }
+                    val effectiveHeightPx = if (measuredContentHeightPx > 0f) {
+                        measuredContentHeightPx
+                    } else {
+                        lineCount * fallbackLineHeightPx
                     }
-                    val gutterHeightDp = with(density) { (totalHeightPx + topPaddingPx * 2).toDp() }
+                    val gutterHeightDp = with(density) { (effectiveHeightPx + topPaddingPx * 2).toDp() }
                         .coerceAtLeast(contentMinHeightDp)
 
-                    // Single-Canvas viewport-culled gutter: O(visible lines) -> buttery 60–120fps!
+                    // Single-Canvas viewport-culled gutter with cached glyph measurements
                     Spacer(
                         modifier = Modifier
                             .width(gutterWidthDp)
                             .height(gutterHeightDp)
                             .background(palette.gutterBackground)
-                            .pointerInput(logicalLineOffsets, lineCount, globalStartLine, fallbackLineHeightPx) {
+                            .pointerInput(layoutCache, lineCount, globalStartLine, fallbackLineHeightPx) {
                                 detectTapGestures { offset ->
                                     val tapY = offset.y - topPaddingPx
-                                    val tops = logicalLineOffsets?.first
-                                    val bottoms = logicalLineOffsets?.second
+                                    val offsets = layoutCache.ensureLineOffsets(layoutCache.layout, lineCount)
+                                    val tops = offsets?.first
+                                    val bottoms = offsets?.second
                                     val clickedLocalIdx = if (tops != null && bottoms != null) {
                                         var found = -1
                                         for (i in 0 until lineCount) {
@@ -281,7 +364,6 @@ fun EditorCanvas(
                                 }
                             }
                             .drawBehind {
-                                // Right border line
                                 drawLine(
                                     color = palette.divider,
                                     start = Offset(size.width, 0f),
@@ -293,10 +375,10 @@ fun EditorCanvas(
                                 val visMin = scrollY - fallbackLineHeightPx * 2f - topPaddingPx
                                 val visMax = scrollY + viewportHeightPx + fallbackLineHeightPx * 2f - topPaddingPx
 
-                                val tops = logicalLineOffsets?.first
-                                val bottoms = logicalLineOffsets?.second
+                                val offsets = layoutCache.ensureLineOffsets(layoutCache.layout, lineCount)
+                                val tops = offsets?.first
+                                val bottoms = offsets?.second
 
-                                // Binary search first visible logical line
                                 var startIdx = 0
                                 if (tops != null && lineCount > 1) {
                                     var lo = 0
@@ -326,16 +408,24 @@ fun EditorCanvas(
                                         )
                                     }
 
+                                    val cacheMap = when {
+                                        isActive -> gutterCache.active
+                                        isBookmarked -> gutterCache.bookmark
+                                        else -> gutterCache.normal
+                                    }
                                     val style = when {
                                         isActive -> activeLineStyle
                                         isBookmarked -> bookmarkLineStyle
                                         else -> normalLineStyle
                                     }
-                                    val measured = textMeasurer.measure(
-                                        text = globalLine.toString(),
-                                        style = style,
-                                        maxLines = 1,
-                                    )
+                                    val measured = cacheMap.getOrPut(globalLine) {
+                                        if (cacheMap.size > 600) cacheMap.clear()
+                                        textMeasurer.measure(
+                                            text = globalLine.toString(),
+                                            style = style,
+                                            maxLines = 1,
+                                        )
+                                    }
                                     val drawX = (size.width - endPaddingPx - measured.size.width).coerceAtLeast(2f)
                                     val baselineShift = ((lineBottom - y) - measured.size.height).coerceAtLeast(0f) * 0.25f
                                     drawText(
@@ -368,14 +458,23 @@ fun EditorCanvas(
                             textStyle = textStyle,
                             cursorBrush = SolidColor(palette.primary),
                             visualTransformation = visualTransformation,
-                            onTextLayout = { layout -> textLayoutResult = layout },
+                            onTextLayout = { layout ->
+                                layoutCache.layout = layout
+                                val bottomPx = if (layout.lineCount > 0) {
+                                    layout.getLineBottom(layout.lineCount - 1)
+                                } else 0f
+                                // Only trigger state update if document height actually changed (e.g. wrap/newline)
+                                if (abs(bottomPx - measuredContentHeightPx) > fallbackLineHeightPx * 0.5f) {
+                                    measuredContentHeightPx = bottomPx
+                                }
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .fillMaxHeight()
                                 .testTag("editor_text_field")
                                 .drawBehind {
                                     if (settings.highlightCurrentLine) {
-                                        val layout = textLayoutResult ?: return@drawBehind
+                                        val layout = layoutCache.layout ?: return@drawBehind
                                         if (layout.lineCount == 0) return@drawBehind
                                         val cursorOffset = tab.value.selection.start
                                             .coerceIn(0, layout.layoutInput.text.length)
@@ -392,7 +491,7 @@ fun EditorCanvas(
                         )
                     }
 
-                    if (tab.value.text.isEmpty()) {
+                    if (rawText.isEmpty()) {
                         Text(
                             text = if (tab.isReadOnly) "Empty document (Read-Only)" else "Start typing or paste text here...",
                             style = textStyle.copy(color = palette.textMuted),

@@ -144,10 +144,10 @@ class LargeDocumentBuffer(fullText: String) {
     }
 
     companion object {
-        const val LARGE_FILE_CHAR_THRESHOLD = 140_000
-        const val LARGE_FILE_LINE_THRESHOLD = 3_000
-        const val LINES_PER_PAGE = 500
-        const val MAX_CHARS_PER_PAGE = 36_000
+        const val LARGE_FILE_CHAR_THRESHOLD = 50_000
+        const val LARGE_FILE_LINE_THRESHOLD = 1_000
+        const val LINES_PER_PAGE = 200
+        const val MAX_CHARS_PER_PAGE = 14_000
 
         fun shouldUseLargeMode(text: String): Boolean {
             if (text.length >= LARGE_FILE_CHAR_THRESHOLD) return true
